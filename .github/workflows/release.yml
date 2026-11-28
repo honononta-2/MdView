@@ -1,0 +1,118 @@
+name: Release
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v*'
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+
+      - name: Enable MSVC environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Set up NSIS
+        uses: nsis-dev/setup-nsis@v1
+        with:
+          version: latest
+
+      - name: Read version
+        id: meta
+        shell: pwsh
+        run: |
+          $v = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches.Groups[1].Value
+          "version=$v" >> $env:GITHUB_OUTPUT
+
+      - name: Build release binary
+        run: cargo build --release
+
+      - name: Build Windows installer
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          makensis "/DVERSION=${{ steps.meta.outputs.version }}" "/DOUTFILE=..\..\dist\MdView-${{ steps.meta.outputs.version }}-x64-setup.exe" installer\windows\installer.nsi
+
+      - name: Upload Windows installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: mdview-windows-installer
+          path: dist/*.exe
+
+  build-macos:
+    runs-on: macos-15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+
+      - name: Read version
+        id: meta
+        run: |
+          v=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+
+      - name: Build release binary
+        run: cargo build --release --target aarch64-apple-darwin
+
+      - name: Build macOS dmg
+        run: |
+          VERSION="${{ steps.meta.outputs.version }}"
+          APP_DIR="staging/MdView.app"
+          mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources" dist
+          cp target/aarch64-apple-darwin/release/mdview "$APP_DIR/Contents/MacOS/mdview"
+          chmod +x "$APP_DIR/Contents/MacOS/mdview"
+          cp assets/icon.icns "$APP_DIR/Contents/Resources/icon.icns"
+          sed "s/__VERSION__/${VERSION}/g" installer/macos/Info.plist > "$APP_DIR/Contents/Info.plist"
+          codesign --force --deep --sign - "$APP_DIR"
+          hdiutil create -volname "MdView" -srcfolder staging -ov -format UDZO "dist/MdView-${VERSION}-arm64.dmg"
+
+      - name: Upload macOS installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: mdview-macos-installer
+          path: dist/*.dmg
+
+  release:
+    needs: [build-windows, build-macos]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download installers
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Create draft release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" release-assets/* \
+            --repo "${GITHUB_REPOSITORY}" \
+            --draft \
+            --title "MdView ${GITHUB_REF_NAME}" \
+            --notes "See the assets to download and install this version."
