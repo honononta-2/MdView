@@ -200,10 +200,14 @@ impl TitleBar {
                                 }))
                             })
                             .when(!disabled, |d| {
-                                d.on_click(cx.listener(move |this, _, window, cx| {
-                                    this.close_all(cx);
-                                    window.dispatch_action(action.boxed_clone(), cx);
-                                }))
+                                d.on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        this.close_all(cx);
+                                        window.dispatch_action(action.boxed_clone(), cx);
+                                    }),
+                                )
                             })
                             .into_any_element(),
                     );
@@ -227,6 +231,15 @@ impl TitleBar {
                             .child(div().w(px(20.)).flex_shrink_0())
                             .child(div().flex_1().child(label))
                             .child(div().ml(px(16.)).text_size(px(9.)).child("▸"))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.open = Some(menu);
+                                    this.submenu = Some(i);
+                                    cx.notify();
+                                }),
+                            )
                             .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                                 if *hovered && this.submenu != Some(i) {
                                     this.submenu = Some(i);
@@ -273,6 +286,7 @@ impl Render for TitleBar {
         let ctrl = |id: &'static str, name: &'static str, area: WindowControlArea, close: bool| {
             div()
                 .id(id)
+                .group(id)
                 .w(px(46.))
                 .h_full()
                 .flex()
@@ -288,7 +302,13 @@ impl Render for TitleBar {
                         d.hover(|s| s.bg(gray(0.15))).active(|s| s.bg(gray(0.22)))
                     }
                 })
-                .child(svg().path(format!("mdview/{}.svg", name)).size(px(10.)))
+                .child(
+                    svg()
+                        .path(format!("mdview/{}.svg", name))
+                        .size(px(10.))
+                        .text_color(p.text)
+                        .when(close, |s| s.group_hover(id, |s| s.text_color(white()))),
+                )
         };
 
         let title_row = div()

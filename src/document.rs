@@ -3,6 +3,7 @@ use std::time::Duration;
 
 use gpui::base::text::{RangeHighlight, TextViewState};
 use gpui::component::input::{Editor, EditorState, Input, InputEvent, InputState};
+use gpui::component::scroll::Scrollbar;
 use gpui::prelude::FluentBuilder as _;
 use gpui::*;
 
@@ -12,7 +13,7 @@ use crate::preview;
 use crate::store::history::{self, UnsavedDiffResult};
 use crate::theme::{gray, pal, white};
 use crate::titlebar::TitleBar;
-use crate::ui::{self, HistorySettingsPanel};
+use crate::ui;
 
 /// Splitタブを出すウィンドウ幅
 const SPLIT_MIN_WIDTH: f32 = 1800.;
@@ -22,6 +23,21 @@ pub enum Mode {
     View,
     Edit,
     Split,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AutoScrollTarget {
+    View,
+    SplitPreview,
+    Editor,
+}
+
+#[derive(Clone, Copy)]
+struct MiddleAutoScroll {
+    target: AutoScrollTarget,
+    origin: Point<Pixels>,
+    current: Point<Pixels>,
+    dragged: bool,
 }
 
 pub struct DocumentView {
@@ -50,18 +66,19 @@ pub struct DocumentView {
     match_index: Option<usize>,
 
     tag_sidebar: bool,
-    tag_modal: bool,
     tags: Vec<String>,
     tag_input: Entity<InputState>,
-    tag_modal_input: Entity<InputState>,
     all_tags: Vec<String>,
     suggestions: Vec<String>,
     suggestion_index: Option<usize>,
 
-    /// HTMLエクスポートの形式選択。値はスタイル付きかどうか
-    export_dialog: Option<bool>,
-    unsaved_diff: Option<(String, UnsavedDiffResult)>,
-    history_settings: Entity<HistorySettingsPanel>,
+    closing_confirmed: bool,
+    synced_ratio: f32,
+    last_editor_scroll_y: f64,
+    last_split_scroll_y: f32,
+    auto_scroll: Option<MiddleAutoScroll>,
+    auto_scroll_task: Option<Task<()>>,
+
     title_bar: Entity<TitleBar>,
 
     history_task: Option<Task<()>>,
@@ -90,12 +107,16 @@ impl DocumentView {
         let find_input = cx.new(|cx| InputState::new(window, cx).placeholder(t(cx, "ui.find_placeholder")));
         let replace_input = cx.new(|cx| InputState::new(window, cx).placeholder(t(cx, "ui.replace_placeholder")));
         let tag_input = cx.new(|cx| InputState::new(window, cx).placeholder(t(cx, "ui.tag_input_placeholder")));
-        let tag_modal_input = cx.new(|cx| InputState::new(window, cx).placeholder(t(cx, "ui.tag_modal_placeholder")));
 
         let mut subscriptions = vec![
             cx.subscribe_in(&editor, window, |this, _, event: &InputEvent, window, cx| {
                 if let InputEvent::Change = event {
                     this.on_editor_changed(window, cx);
+                }
+            }),
+            cx.observe(&editor, |this, _, cx| {
+                if this.mode == Mode::Split {
+                    this.sync_from_editor(cx);
                 }
             }),
             cx.subscribe_in(&find_input, window, |this, _, event: &InputEvent, window, cx| match event {
@@ -130,11 +151,6 @@ impl DocumentView {
                 }
                 _ => {}
             }),
-            cx.subscribe_in(&tag_modal_input, window, |this, _, event: &InputEvent, window, cx| {
-                if let InputEvent::PressEnter { .. } = event {
-                    this.add_tag_from_modal(window, cx);
-                }
-            }),
         ];
 
         subscriptions.push(cx.observe_window_appearance(window, |_, window, cx| {
@@ -143,10 +159,16 @@ impl DocumentView {
             }
         }));
 
-        // 未保存のまま閉じようとしたら確認する
+        // 未保存のまま閉じようとしたら別ウィンドウのモーダルで確認する
         let this_entity = cx.entity().downgrade();
         let label_for_close = label.clone();
         window.on_window_should_close(cx, move |window, cx| {
+            if this_entity.upgrade().map_or(true, |e| e.read(cx).closing_confirmed) {
+                return true;
+            }
+            if app::modal_for(window.window_handle().window_id(), cx).is_some() {
+                return false;
+            }
             let dirty = AppState::get(cx)
                 .bridge
                 .states
@@ -157,28 +179,56 @@ impl DocumentView {
             if !dirty {
                 return true;
             }
+            let parent = window.window_handle();
+            let this = this_entity.clone();
+            let confirm_title = t(cx, "ui.unsaved_confirm");
             let save = t(cx, "ui.unsaved_save");
             let dont = t(cx, "ui.unsaved_dont_save");
             let cancel = t(cx, "ui.unsaved_cancel");
-            let answers = [save.as_ref(), dont.as_ref(), cancel.as_ref()];
-            let rx = window.prompt(PromptLevel::Warning, &t(cx, "ui.unsaved_confirm"), None, &answers, cx);
-            let this = this_entity.clone();
-            window
-                .spawn(cx, async move |cx| match rx.await {
-                    Ok(0) => {
-                        let saved = this.update_in(cx, |this, window, cx| this.save(false, window, cx));
-                        if let Ok(task) = saved {
-                            if task.await {
-                                cx.update(|window, _| window.remove_window()).ok();
-                            }
-                        }
+            ui::open_prompt(
+                parent,
+                &confirm_title,
+                confirm_title.clone(),
+                None,
+                vec![(save, true), (dont, false), (cancel, false)],
+                Some(2),
+                cx,
+                move |choice, cx| match choice {
+                    0 => {
+                        parent
+                            .update(cx, |_, window, cx| {
+                                let Some(doc) = this.upgrade() else { return };
+                                let task = doc.update(cx, |d, cx| d.save(false, window, cx));
+                                let doc_weak = this.clone();
+                                window
+                                    .spawn(cx, async move |cx| {
+                                        if task.await {
+                                            cx.update(|window, cx| {
+                                                if let Some(d) = doc_weak.upgrade() {
+                                                    d.update(cx, |d, _| d.closing_confirmed = true);
+                                                }
+                                                window.remove_window();
+                                            })
+                                            .ok();
+                                        }
+                                    })
+                                    .detach();
+                            })
+                            .ok();
                     }
-                    Ok(1) => {
-                        cx.update(|window, _| window.remove_window()).ok();
+                    1 => {
+                        parent
+                            .update(cx, |_, window, cx| {
+                                if let Some(doc) = this.upgrade() {
+                                    doc.update(cx, |d, _| d.closing_confirmed = true);
+                                }
+                                window.remove_window();
+                            })
+                            .ok();
                     }
                     _ => {}
-                })
-                .detach();
+                },
+            );
             false
         });
 
@@ -187,11 +237,24 @@ impl DocumentView {
             .map(|p| AppState::get(cx).tags.get_tags(p))
             .unwrap_or_default();
 
-        // 前回保存されなかった変更があれば復元を確認する
+        // 前回保存されなかった変更があれば復元を別ウィンドウのモーダルで確認する
         let unsaved_diff = saved_path.as_ref().and_then(|p| {
             let hash = history::path_hash(p);
             history::get_unsaved_diff(&hash).map(|d| (hash, d))
         });
+        if let Some((hash, diff)) = unsaved_diff {
+            let parent = window.window_handle();
+            let doc = cx.entity().downgrade();
+            window
+                .spawn(cx, async move |cx| {
+                    cx.background_executor().timer(Duration::from_millis(50)).await;
+                    cx.update(|_, cx| {
+                        open_unsaved_diff_modal(parent, hash, diff, doc, cx);
+                    })
+                    .ok();
+                })
+                .detach();
+        }
 
         let title_bar = cx.new(|_| TitleBar::new(title.clone(), false));
         let mut this = Self {
@@ -215,16 +278,17 @@ impl DocumentView {
             matches: Vec::new(),
             match_index: None,
             tag_sidebar: false,
-            tag_modal: false,
             tags,
             tag_input,
-            tag_modal_input,
             all_tags: Vec::new(),
             suggestions: Vec::new(),
             suggestion_index: None,
-            export_dialog: None,
-            unsaved_diff,
-            history_settings: cx.new(|cx| HistorySettingsPanel::new(window, cx)),
+            closing_confirmed: false,
+            synced_ratio: 0.0,
+            last_editor_scroll_y: 0.0,
+            last_split_scroll_y: 0.0,
+            auto_scroll: None,
+            auto_scroll_task: None,
             title_bar,
             history_task: None,
             preview_task: None,
@@ -235,6 +299,13 @@ impl DocumentView {
         this.update_window_title(window, cx);
         this.focus_handle.focus(window, cx);
         this
+    }
+
+    pub fn restore_focus(&self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.mode {
+            Mode::View => self.focus_handle.focus(window, cx),
+            Mode::Edit | Mode::Split => self.editor.update(cx, |e, cx| e.focus(window, cx)),
+        }
     }
 
     pub fn form_inputs(&self) -> &[Entity<InputState>] {
@@ -438,13 +509,212 @@ impl DocumentView {
         cx.notify();
     }
 
-    // --- モード切替 ---
+    // --- モード切替・スクロール同期・中央クリック自動スクロール ---
+
+    fn editor_max_scroll(&self, cx: &App) -> f64 {
+        let e = self.editor.read(cx);
+        let viewport_h = f64::from(f32::from(e.input_bounds().size.height));
+        (e.content_height_f64() - viewport_h).max(0.0)
+    }
+
+    fn current_scroll_ratio(&self, cx: &App) -> f32 {
+        match self.mode {
+            Mode::View => {
+                let max = f32::from(self.view_scroll.max_offset().y).max(0.0);
+                if max > 0.0 {
+                    (-f32::from(self.view_scroll.offset().y) / max).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                }
+            }
+            Mode::Edit => {
+                let max = self.editor_max_scroll(cx);
+                if max > 0.0 {
+                    (-self.editor.read(cx).scroll_y_f64() / max).clamp(0.0, 1.0) as f32
+                } else {
+                    0.0
+                }
+            }
+            Mode::Split => self.synced_ratio,
+        }
+    }
+
+    fn apply_scroll_ratio(&mut self, ratio: f32, cx: &mut Context<Self>) {
+        let ratio = ratio.clamp(0.0, 1.0);
+        self.synced_ratio = ratio;
+        match self.mode {
+            Mode::View => {
+                let max = f32::from(self.view_scroll.max_offset().y).max(0.0);
+                self.view_scroll.set_offset(point(px(0.), px(-max * ratio)));
+            }
+            Mode::Edit => {
+                let max = self.editor_max_scroll(cx);
+                let target = -max * (ratio as f64);
+                self.last_editor_scroll_y = target;
+                self.editor.update(cx, |e, cx| e.set_scroll_y_f64(target, cx));
+            }
+            Mode::Split => {
+                let max_e = self.editor_max_scroll(cx);
+                let target_e = -max_e * (ratio as f64);
+                self.last_editor_scroll_y = target_e;
+                self.editor.update(cx, |e, cx| e.set_scroll_y_f64(target_e, cx));
+
+                let max_p = f32::from(self.split_scroll.max_offset().y).max(0.0);
+                let target_p = -max_p * ratio;
+                self.last_split_scroll_y = target_p;
+                self.split_scroll.set_offset(point(px(0.), px(target_p)));
+            }
+        }
+    }
+
+    fn sync_from_editor(&mut self, cx: &mut Context<Self>) {
+        if self.mode != Mode::Split {
+            return;
+        }
+        let y = self.editor.read(cx).scroll_y_f64();
+        if (y - self.last_editor_scroll_y).abs() < 0.5 {
+            return;
+        }
+        self.last_editor_scroll_y = y;
+        let max_e = self.editor_max_scroll(cx);
+        let ratio = if max_e > 0.0 {
+            (-y / max_e).clamp(0.0, 1.0) as f32
+        } else {
+            0.0
+        };
+        self.synced_ratio = ratio;
+        let max_p = f32::from(self.split_scroll.max_offset().y).max(0.0);
+        let target_p = -max_p * ratio;
+        self.last_split_scroll_y = target_p;
+        self.split_scroll.set_offset(point(px(0.), px(target_p)));
+        cx.notify();
+    }
+
+    fn sync_from_split_preview(&mut self, cx: &mut Context<Self>) {
+        if self.mode != Mode::Split {
+            return;
+        }
+        let y = f32::from(self.split_scroll.offset().y);
+        if (y - self.last_split_scroll_y).abs() < 0.5 {
+            return;
+        }
+        self.last_split_scroll_y = y;
+        let max_p = f32::from(self.split_scroll.max_offset().y).max(0.0);
+        let ratio = if max_p > 0.0 {
+            (-y / max_p).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        self.synced_ratio = ratio;
+        let max_e = self.editor_max_scroll(cx);
+        let target_e = -max_e * (ratio as f64);
+        self.last_editor_scroll_y = target_e;
+        self.editor.update(cx, |e, cx| e.set_scroll_y_f64(target_e, cx));
+    }
+
+    fn start_auto_scroll(
+        &mut self,
+        target: AutoScrollTarget,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.auto_scroll.is_some() {
+            self.stop_auto_scroll(cx);
+            return;
+        }
+        self.auto_scroll = Some(MiddleAutoScroll {
+            target,
+            origin: position,
+            current: position,
+            dragged: false,
+        });
+        self.auto_scroll_task = Some(cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(16)).await;
+                let keep_going = this
+                    .update_in(cx, |this, _, cx| this.tick_auto_scroll(cx))
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        }));
+        cx.notify();
+    }
+
+    fn update_auto_scroll_cursor(&mut self, position: Point<Pixels>, pressed: Option<MouseButton>, cx: &mut Context<Self>) {
+        let Some(state) = self.auto_scroll.as_mut() else {
+            return;
+        };
+        state.current = position;
+        if pressed == Some(MouseButton::Middle) {
+            let dx = f32::from(position.x - state.origin.x);
+            let dy = f32::from(position.y - state.origin.y);
+            if dx * dx + dy * dy > 36.0 {
+                state.dragged = true;
+            }
+        }
+        cx.notify();
+    }
+
+    fn stop_auto_scroll(&mut self, cx: &mut Context<Self>) {
+        if self.auto_scroll.take().is_some() {
+            self.auto_scroll_task = None;
+            cx.notify();
+        }
+    }
+
+    fn tick_auto_scroll(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(state) = self.auto_scroll else {
+            return false;
+        };
+        let dy = f32::from(state.current.y - state.origin.y);
+        const DEAD_ZONE: f32 = 8.0;
+        if dy.abs() <= DEAD_ZONE {
+            return true;
+        }
+        let excess = dy.abs() - DEAD_ZONE;
+        let speed = ((excess * 0.22) + (excess * excess * 0.0015)).clamp(0.8, 60.0) * dy.signum();
+        match state.target {
+            AutoScrollTarget::View => {
+                let max = self.view_scroll.max_offset().y;
+                let mut offset = self.view_scroll.offset();
+                let next_y = (offset.y - px(speed)).clamp(-max, px(0.));
+                if f32::from(next_y - offset.y).abs() > 0.01 {
+                    offset.y = next_y;
+                    self.view_scroll.set_offset(offset);
+                    cx.notify();
+                }
+            }
+            AutoScrollTarget::SplitPreview => {
+                let max = self.split_scroll.max_offset().y;
+                let mut offset = self.split_scroll.offset();
+                let next_y = (offset.y - px(speed)).clamp(-max, px(0.));
+                if f32::from(next_y - offset.y).abs() > 0.01 {
+                    offset.y = next_y;
+                    self.split_scroll.set_offset(offset);
+                    self.sync_from_split_preview(cx);
+                    cx.notify();
+                }
+            }
+            AutoScrollTarget::Editor => {
+                self.editor.update(cx, |e, cx| {
+                    e.scroll_by_y_f64(-(speed as f64), cx);
+                });
+            }
+        }
+        true
+    }
 
     fn set_mode(&mut self, mode: Mode, window: &mut Window, cx: &mut Context<Self>) {
         if self.mode == mode {
             return;
         }
+        self.stop_auto_scroll(cx);
+        let ratio = self.current_scroll_ratio(cx);
         self.mode = mode;
+        self.synced_ratio = ratio;
         self.refresh_preview(window, cx);
         match mode {
             Mode::View => {
@@ -455,6 +725,15 @@ impl DocumentView {
                 self.editor.update(cx, |e, cx| e.focus(window, cx));
             }
         }
+        cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(16)).await;
+            this.update_in(cx, |this, _, cx| {
+                this.apply_scroll_ratio(ratio, cx);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
         cx.notify();
     }
 
@@ -486,7 +765,16 @@ impl DocumentView {
                 true
             }
             Err(e) => {
-                let _ = window.prompt(PromptLevel::Critical, &e, None, &["OK"], cx);
+                ui::open_prompt(
+                    window.window_handle(),
+                    "MdView",
+                    e,
+                    None,
+                    vec![("OK".into(), true)],
+                    Some(0),
+                    cx,
+                    |_, _| {},
+                );
                 false
             }
         }
@@ -536,8 +824,20 @@ impl DocumentView {
 
     // --- エクスポート・コピー ---
 
+    fn open_export_html_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let parent = window.window_handle();
+        let doc = cx.entity().downgrade();
+        app::open_modal(parent, "HTMLエクスポート", size(px(320.), px(210.)), false, cx, move |_, cx| {
+            ExportHtmlModal {
+                focus_handle: cx.focus_handle(),
+                styled: true,
+                doc_window: parent,
+                doc,
+            }
+        });
+    }
+
     fn run_export_html(&mut self, styled: bool, window: &mut Window, cx: &mut Context<Self>) {
-        self.export_dialog = None;
         let name = format!("{}.html", self.title);
         let markdown = self.content.clone();
         let title = self.title.clone();
@@ -587,7 +887,16 @@ impl DocumentView {
                 .await;
             if let Err(e) = result {
                 cx.update(|window, cx| {
-                    let _ = window.prompt(PromptLevel::Critical, &e, None, &["OK"], cx);
+                    ui::open_prompt(
+                        window.window_handle(),
+                        "MdView",
+                        e,
+                        None,
+                        vec![("OK".into(), true)],
+                        Some(0),
+                        cx,
+                        |_, _| {},
+                    );
                 })
                 .ok();
             }
@@ -773,7 +1082,17 @@ impl DocumentView {
     fn require_saved(&self, key: &str, window: &mut Window, cx: &mut Context<Self>) -> Option<String> {
         let path = self.saved_path(cx);
         if path.is_none() {
-            let _ = window.prompt(PromptLevel::Info, &t(cx, key), None, &["OK"], cx);
+            let msg = t(cx, key);
+            ui::open_prompt(
+                window.window_handle(),
+                "MdView",
+                msg,
+                None,
+                vec![("OK".into(), true)],
+                Some(0),
+                cx,
+                |_, _| {},
+            );
         }
         path
     }
@@ -786,12 +1105,12 @@ impl DocumentView {
         if self.require_saved("ui.tag_save_first_add", window, cx).is_none() {
             return;
         }
-        self.tag_modal = true;
-        self.tag_modal_input.update(cx, |i, cx| {
-            i.set_value("", window, cx);
-            i.focus(window, cx);
+        let parent = window.window_handle();
+        let doc = cx.entity().downgrade();
+        let title = t(cx, "menu.tag_add");
+        app::open_modal(parent, &title, size(px(380.), px(140.)), false, cx, move |window, cx| {
+            TagAddModal::new(doc, window, cx)
         });
-        cx.notify();
     }
 
     fn tag_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -818,6 +1137,7 @@ impl DocumentView {
         self.tags = state.tags.get_tags(&path);
         self.all_tags.clear();
         app::refresh_home(cx);
+        cx.notify();
         true
     }
 
@@ -826,15 +1146,6 @@ impl DocumentView {
         if self.add_tag(&tag, cx) {
             self.tag_input.update(cx, |i, cx| i.set_value("", window, cx));
             self.hide_suggestions(cx);
-        }
-        cx.notify();
-    }
-
-    fn add_tag_from_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let tag = self.tag_modal_input.read(cx).value().to_string();
-        if self.add_tag(&tag, cx) {
-            self.tag_modal = false;
-            self.focus_handle.focus(window, cx);
         }
         cx.notify();
     }
@@ -902,10 +1213,6 @@ impl DocumentView {
         cx.refresh_windows();
     }
 
-    pub fn show_history_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.history_settings.update(cx, |p, cx| p.show(window, cx));
-    }
-
     /// ドロップされたMarkdownファイルの内容で本文とタイトルを差し替える
     fn drop_files(&mut self, paths: &ExternalPaths, window: &mut Window, cx: &mut Context<Self>) {
         let Some(path) = paths.paths().first() else { return };
@@ -921,33 +1228,6 @@ impl DocumentView {
         self.replace_content(text, window, cx);
         self.sync_content(cx);
         self.update_window_title(window, cx);
-        cx.notify();
-    }
-
-    // --- 未保存差分の復元 ---
-
-    fn resolve_unsaved(&mut self, choice: u8, window: &mut Window, cx: &mut Context<Self>) {
-        match choice {
-            0 => {
-                if let Some((hash, _)) = self.unsaved_diff.take() {
-                    AppState::get_mut(cx).history.delete_unsaved_entries(&hash).ok();
-                }
-            }
-            1 => {
-                // 一時ファイルで開いてもモーダルは閉じない
-                if let Some((_, diff)) = self.unsaved_diff.as_ref() {
-                    let latest = diff.latest_content.clone();
-                    let _ = app::open_document(None, None, Some(latest), None, cx);
-                }
-            }
-            _ => {
-                if let Some((_, diff)) = self.unsaved_diff.take() {
-                    self.replace_content(diff.latest_content.clone(), window, cx);
-                    self.sync_content(cx);
-                    self.save(false, window, cx).detach();
-                }
-            }
-        }
         cx.notify();
     }
 
@@ -1310,43 +1590,177 @@ impl DocumentView {
             .child(action("status-tag-edit", t(cx, "ui.status_tag_edit")).on_click(cx.listener(|this, _, window, cx| this.tag_edit(window, cx))))
     }
 
-    fn render_tag_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_auto_scroll_overlay(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+        let state = self.auto_scroll?;
         let p = pal(cx);
-        // 旧版と同じく、暗幕の右下に入力欄を出す
-        div()
-            .id("tag-add-overlay")
-            .absolute()
-            .top_0()
-            .left_0()
-            .size_full()
-            .flex()
-            .items_end()
-            .justify_end()
-            .p(px(16.))
-            .occlude()
-            .bg(p.overlay())
-            .child(
-                div()
-                    .w(px(360.))
-                    .p(px(4.))
-                    .bg(p.bg)
-                    .border_1()
-                    .border_color(p.border)
-                    .rounded(px(8.))
-                    .shadow_lg()
-                    .child(
-                        div()
-                            .px(px(14.))
-                            .py(px(10.))
-                            .text_size(px(15.))
-                            .text_color(p.text)
-                            .child(Input::new(&self.tag_modal_input).appearance(false)),
-                    ),
-            )
+        let dy = f32::from(state.current.y - state.origin.y);
+        let glyph = if dy < -8.0 {
+            "▲"
+        } else if dy > 8.0 {
+            "▼"
+        } else {
+            "●"
+        };
+        Some(
+            div()
+                .id("auto-scroll-capture")
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .occlude()
+                .cursor(CursorStyle::ResizeUpDown)
+                .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                    this.update_auto_scroll_cursor(event.position, event.pressed_button, cx);
+                }))
+                .on_mouse_up(
+                    MouseButton::Middle,
+                    cx.listener(|this, _, _, cx| {
+                        if this.auto_scroll.as_ref().is_some_and(|s| s.dragged) {
+                            this.stop_auto_scroll(cx);
+                        }
+                    }),
+                )
+                .on_any_mouse_down(cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.stop_auto_scroll(cx);
+                }))
+                .on_scroll(cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.stop_auto_scroll(cx);
+                }))
+                .child(
+                    div()
+                        .absolute()
+                        .left(state.origin.x - px(13.))
+                        .top(state.origin.y - px(13.))
+                        .size(px(26.))
+                        .rounded_full()
+                        .bg(p.bg)
+                        .border_1()
+                        .border_color(p.border)
+                        .shadow_md()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(10.))
+                        .text_color(p.text2)
+                        .child(glyph),
+                ),
+        )
+    }
+}
+
+/// タグ追加用の別ウィンドウモーダル
+struct TagAddModal {
+    input: Entity<InputState>,
+    doc: WeakEntity<DocumentView>,
+    _sub: Subscription,
+}
+
+impl TagAddModal {
+    fn new(doc: WeakEntity<DocumentView>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder(t(cx, "ui.tag_modal_placeholder")));
+        let sub = cx.subscribe_in(&input, window, |this, _, event: &InputEvent, window, cx| {
+            if let InputEvent::PressEnter { .. } = event {
+                this.submit(window, cx);
+            }
+        });
+        Self { input, doc, _sub: sub }
     }
 
-    fn render_export_dialog(&self, styled: bool, cx: &mut Context<Self>) -> impl IntoElement {
+    fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let tag = self.input.read(cx).value().to_string();
+        if tag.trim().is_empty() {
+            return;
+        }
+        let added = self
+            .doc
+            .upgrade()
+            .map_or(false, |d| d.update(cx, |d, cx| d.add_tag(&tag, cx)));
+        if added {
+            window.remove_window();
+        }
+    }
+}
+
+impl Focusable for TagAddModal {
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        self.input.focus_handle(cx)
+    }
+}
+
+impl Render for TagAddModal {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = pal(cx);
+        div()
+            .id("tag-add-modal")
+            .relative()
+            .size_full()
+            .flex()
+            .flex_col()
+            .justify_between()
+            .p(px(16.))
+            .bg(p.bg)
+            .text_color(p.text)
+            .on_key_down(|event: &KeyDownEvent, window, _| {
+                if event.keystroke.key == "escape" {
+                    window.remove_window();
+                }
+            })
+            .child(ui::text_field(&self.input, 14., cx).px(px(10.)).py(px(6.)))
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap(px(8.))
+                    .child(ui::modal_btn("tag-modal-cancel", t(cx, "ui.unsaved_cancel"), false, cx).on_click(|_, window, _| {
+                        window.remove_window();
+                    }))
+                    .child(ui::modal_btn("tag-modal-ok", t(cx, "ui.tag_add_action"), true, cx).on_click(cx.listener(|this, _, window, cx| {
+                        this.submit(window, cx);
+                    }))),
+            )
+            .children(ui::modal_backdrop(window, cx))
+    }
+}
+
+/// HTMLエクスポート形式選択用の別ウィンドウモーダル
+struct ExportHtmlModal {
+    focus_handle: FocusHandle,
+    styled: bool,
+    doc_window: AnyWindowHandle,
+    doc: WeakEntity<DocumentView>,
+}
+
+impl ExportHtmlModal {
+    fn confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let styled = self.styled;
+        let doc_window = self.doc_window;
+        let doc = self.doc.clone();
+        window.remove_window();
+        cx.defer(move |cx| {
+            doc_window
+                .update(cx, |_, w, cx| {
+                    if let Some(d) = doc.upgrade() {
+                        d.update(cx, |d, cx| d.run_export_html(styled, w, cx));
+                    }
+                })
+                .ok();
+        });
+    }
+}
+
+impl Focusable for ExportHtmlModal {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl Render for ExportHtmlModal {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = pal(cx);
+        let styled = self.styled;
         let radio = |id: &'static str, label: &'static str, value: bool, cx: &mut Context<Self>| {
             let checked = styled == value;
             div()
@@ -1354,7 +1768,7 @@ impl DocumentView {
                 .flex()
                 .items_center()
                 .gap(px(6.))
-                .mb(px(4.))
+                .mb(px(6.))
                 .text_size(px(14.))
                 .text_color(p.text)
                 .cursor_pointer()
@@ -1371,62 +1785,133 @@ impl DocumentView {
                 )
                 .child(label)
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.export_dialog = Some(value);
+                    this.styled = value;
                     cx.notify();
                 }))
         };
-        ui::overlay(cx).child(
-            ui::modal_box(300., cx)
-                .p(px(20.))
-                .child(div().text_size(px(14.)).font_weight(FontWeight::BOLD).mb(px(12.)).child("HTMLエクスポート"))
-                .child(div().text_size(px(14.)).mb(px(8.)).child("スタイル:"))
-                .child(
-                    div()
-                        .mb(px(16.))
-                        .child(radio("export-styled", "スタイル付き", true, cx))
-                        .child(radio("export-structure", "構造のみ", false, cx)),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .justify_end()
-                        .gap(px(8.))
-                        .mt(px(16.))
-                        .child(ui::modal_btn("export-cancel", "キャンセル", false, cx).on_click(cx.listener(|this, _, _, cx| {
-                            this.export_dialog = None;
-                            cx.notify();
-                        })))
-                        .child(ui::modal_btn("export-ok", "エクスポート", true, cx).on_click(cx.listener(move |this, _, window, cx| {
-                            this.run_export_html(styled, window, cx);
-                        }))),
-                ),
-        )
-    }
-
-    fn render_unsaved_modal(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
-        let (_, diff) = self.unsaved_diff.as_ref()?;
-        let p = pal(cx);
-        let content = ui::modal_box(600., cx)
+        div()
+            .id("export-html-modal")
+            .track_focus(&self.focus_handle)
+            .relative()
+            .size_full()
+            .flex()
+            .flex_col()
+            .justify_between()
             .p(px(20.))
-            .max_h(relative(0.8))
-            .child(div().text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).mb(px(16.)).child(t(cx, "ui.history_unsaved_diff_title")))
+            .bg(p.bg)
+            .text_color(p.text)
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| match event.keystroke.key.as_str() {
+                "escape" => window.remove_window(),
+                "enter" => this.confirm(window, cx),
+                _ => {}
+            }))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .child(div().text_size(px(14.)).mb(px(10.)).child("スタイル:"))
+                    .child(radio("export-styled", "スタイル付き", true, cx))
+                    .child(radio("export-structure", "構造のみ", false, cx)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap(px(8.))
+                    .child(ui::modal_btn("export-cancel", "キャンセル", false, cx).on_click(|_, window, _| {
+                        window.remove_window();
+                    }))
+                    .child(ui::modal_btn("export-ok", "エクスポート", true, cx).on_click(cx.listener(|this, _, window, cx| {
+                        this.confirm(window, cx);
+                    }))),
+            )
+            .children(ui::modal_backdrop(window, cx))
+    }
+}
+
+/// 前回未保存だった変更の復元確認モーダルウィンドウ
+struct UnsavedDiffModal {
+    focus_handle: FocusHandle,
+    hash: String,
+    diff: UnsavedDiffResult,
+    doc_window: AnyWindowHandle,
+    doc: WeakEntity<DocumentView>,
+    scroll: ScrollHandle,
+}
+
+fn open_unsaved_diff_modal(
+    parent: AnyWindowHandle,
+    hash: String,
+    diff: UnsavedDiffResult,
+    doc: WeakEntity<DocumentView>,
+    cx: &mut App,
+) {
+    let title = t(cx, "ui.history_unsaved_diff_title");
+    app::open_modal(parent, &title, size(px(620.), px(460.)), true, cx, move |_, cx| UnsavedDiffModal {
+        focus_handle: cx.focus_handle(),
+        hash,
+        diff,
+        doc_window: parent,
+        doc,
+        scroll: ScrollHandle::new(),
+    });
+}
+
+impl Focusable for UnsavedDiffModal {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl Render for UnsavedDiffModal {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = pal(cx);
+        div()
+            .id("unsaved-diff-modal")
+            .track_focus(&self.focus_handle)
+            .relative()
+            .size_full()
+            .flex()
+            .flex_col()
+            .p(px(20.))
+            .bg(p.bg)
+            .text_color(p.text)
+            .on_key_down(|event: &KeyDownEvent, window, _| {
+                if event.keystroke.key == "escape" {
+                    window.remove_window();
+                }
+            })
             .child(
                 div()
                     .text_size(px(14.))
                     .line_height(relative(1.5))
-                    .child(tf(cx, "ui.history_unsaved_diff_desc", "count", diff.unsaved_count)),
+                    .child(tf(cx, "ui.history_unsaved_diff_desc", "count", self.diff.unsaved_count)),
             )
             .child(
                 div()
-                    .id("unsaved-diff-view")
+                    .relative()
                     .mt(px(12.))
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
                     .border_1()
                     .border_color(p.border)
                     .rounded(px(4.))
-                    .child(ui::diff_lines(&diff.diff_lines, 5000, cx)),
+                    .child(
+                        div()
+                            .id("unsaved-diff-view")
+                            .size_full()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.scroll)
+                            .child(ui::diff_lines(&self.diff.diff_lines, 5000, cx)),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .size_full()
+                            .child(Scrollbar::vertical(&self.scroll).id("unsaved-diff-scrollbar").viewport_from_layout()),
+                    ),
             )
             .child(
                 div()
@@ -1435,11 +1920,48 @@ impl DocumentView {
                     .justify_end()
                     .gap(px(8.))
                     .mt(px(16.))
-                    .child(ui::modal_btn("unsaved-discard", t(cx, "ui.history_unsaved_discard"), false, cx).on_click(cx.listener(|this, _, window, cx| this.resolve_unsaved(0, window, cx))))
-                    .child(ui::modal_btn("unsaved-temp", t(cx, "ui.history_unsaved_open_temp"), false, cx).on_click(cx.listener(|this, _, window, cx| this.resolve_unsaved(1, window, cx))))
-                    .child(ui::modal_btn("unsaved-save", t(cx, "ui.history_unsaved_save"), true, cx).on_click(cx.listener(|this, _, window, cx| this.resolve_unsaved(2, window, cx)))),
-            );
-        Some(ui::overlay(cx).child(content))
+                    .child(
+                        ui::modal_btn("unsaved-discard", t(cx, "ui.history_unsaved_discard"), false, cx).on_click(cx.listener(
+                            |this, _, window, cx| {
+                                let hash = this.hash.clone();
+                                AppState::get_mut(cx).history.delete_unsaved_entries(&hash).ok();
+                                window.remove_window();
+                            },
+                        )),
+                    )
+                    .child(
+                        ui::modal_btn("unsaved-temp", t(cx, "ui.history_unsaved_open_temp"), false, cx).on_click(cx.listener(
+                            |this, _, _, cx| {
+                                let latest = this.diff.latest_content.clone();
+                                let _ = app::open_document(None, None, Some(latest), None, cx);
+                            },
+                        )),
+                    )
+                    .child(
+                        ui::modal_btn("unsaved-save", t(cx, "ui.history_unsaved_save"), true, cx).on_click(cx.listener(
+                            |this, _, window, cx| {
+                                let latest = this.diff.latest_content.clone();
+                                let doc_window = this.doc_window;
+                                let doc = this.doc.clone();
+                                window.remove_window();
+                                cx.defer(move |cx| {
+                                    doc_window
+                                        .update(cx, |_, w, cx| {
+                                            if let Some(d) = doc.upgrade() {
+                                                d.update(cx, |d, cx| {
+                                                    d.replace_content(latest, w, cx);
+                                                    d.sync_content(cx);
+                                                    d.save(false, w, cx).detach();
+                                                });
+                                            }
+                                        })
+                                        .ok();
+                                });
+                            },
+                        )),
+                    ),
+            )
+            .children(ui::modal_backdrop(window, cx))
     }
 }
 
@@ -1457,16 +1979,60 @@ impl Render for DocumentView {
             self.mode = Mode::Edit;
         }
 
+        let has_modal = app::modal_for(window.window_handle().window_id(), cx).is_some();
+        if !has_modal && window.focused(cx).is_none() {
+            self.restore_focus(window, cx);
+        }
+
+        if self.mode == Mode::Split {
+            let split_y = f32::from(self.split_scroll.offset().y);
+            let editor_y = self.editor.read(cx).scroll_y_f64();
+            if (split_y - self.last_split_scroll_y).abs() >= 0.5 {
+                self.sync_from_split_preview(cx);
+            } else if (editor_y - self.last_editor_scroll_y).abs() >= 0.5 {
+                self.sync_from_editor(cx);
+            }
+        }
+
         let body = match self.mode {
             Mode::View => div()
-                .id("scroll-area")
+                .id("view-pane")
+                .relative()
                 .size_full()
-                .overflow_y_scroll()
-                .track_scroll(&self.view_scroll)
-                .child(self.render_preview(0, &self.view_scroll, cx))
+                .on_mouse_down(
+                    MouseButton::Middle,
+                    cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                        cx.stop_propagation();
+                        this.start_auto_scroll(AutoScrollTarget::View, event.position, window, cx);
+                    }),
+                )
+                .child(
+                    div()
+                        .id("scroll-area")
+                        .size_full()
+                        .overflow_y_scroll()
+                        .track_scroll(&self.view_scroll)
+                        .child(self.render_preview(0, &self.view_scroll, cx)),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size_full()
+                        .child(Scrollbar::vertical(&self.view_scroll).id("view-scrollbar").viewport_from_layout()),
+                )
                 .into_any_element(),
             Mode::Edit => div()
+                .id("edit-pane")
                 .size_full()
+                .on_mouse_down(
+                    MouseButton::Middle,
+                    cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                        cx.stop_propagation();
+                        this.start_auto_scroll(AutoScrollTarget::Editor, event.position, window, cx);
+                    }),
+                )
                 .child(
                     div()
                         .w_full()
@@ -1483,22 +2049,54 @@ impl Render for DocumentView {
                 .size_full()
                 .child(
                     div()
+                        .id("split-editor-pane")
                         .flex_1()
                         .min_w_0()
                         .h_full()
                         .border_r_1()
                         .border_color(p.border)
+                        .on_mouse_down(
+                            MouseButton::Middle,
+                            cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                                cx.stop_propagation();
+                                this.start_auto_scroll(AutoScrollTarget::Editor, event.position, window, cx);
+                            }),
+                        )
                         .child(self.render_editor()),
                 )
                 .child(
                     div()
-                        .id("split-preview")
+                        .id("split-preview-pane")
+                        .relative()
                         .flex_1()
                         .min_w_0()
                         .h_full()
-                        .overflow_y_scroll()
-                        .track_scroll(&self.split_scroll)
-                        .child(self.render_preview(1, &self.split_scroll, cx)),
+                        .on_mouse_down(
+                            MouseButton::Middle,
+                            cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                                cx.stop_propagation();
+                                this.start_auto_scroll(AutoScrollTarget::SplitPreview, event.position, window, cx);
+                            }),
+                        )
+                        .child(
+                            div()
+                                .id("split-preview")
+                                .size_full()
+                                .overflow_y_scroll()
+                                .track_scroll(&self.split_scroll)
+                                .on_scroll(cx.listener(|this, _, _, cx| {
+                                    this.sync_from_split_preview(cx);
+                                }))
+                                .child(self.render_preview(1, &self.split_scroll, cx)),
+                        )
+                        .child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .left_0()
+                                .size_full()
+                                .child(Scrollbar::vertical(&self.split_scroll).id("split-scrollbar").viewport_from_layout()),
+                        ),
                 )
                 .into_any_element(),
         };
@@ -1507,82 +2105,86 @@ impl Render for DocumentView {
             .id("document")
             .key_context("Document")
             .track_focus(&self.focus_handle)
+            .relative()
             .flex()
             .flex_col()
             .size_full()
             .bg(p.bg)
             .text_color(p.text)
-            .on_action(cx.listener(|this, _: &Save, window, cx| {
-                this.save(false, window, cx).detach();
-            }))
-            .on_action(cx.listener(|this, _: &SaveAs, window, cx| {
-                this.save(true, window, cx).detach();
-            }))
-            .on_action(cx.listener(|this, _: &Reload, window, cx| this.reload(window, cx)))
-            .on_action(cx.listener(|this, _: &ExportPdf, window, cx| this.export_pdf(false, window, cx)))
-            .on_action(cx.listener(|this, _: &ExportHtml, _, cx| {
-                this.export_dialog = Some(true);
-                cx.notify();
-            }))
-            .on_action(cx.listener(|this, _: &Print, window, cx| this.export_pdf(true, window, cx)))
-            .on_action(cx.listener(|this, _: &CopyMarkdown, _, cx| this.copy(0, cx)))
-            .on_action(cx.listener(|this, _: &CopyHtml, _, cx| this.copy(1, cx)))
-            .on_action(cx.listener(|this, _: &CopyPlainText, _, cx| this.copy(2, cx)))
-            .on_action(cx.listener(|this, _: &Find, window, cx| {
-                if this.find_open {
-                    this.hide_find(window, cx)
-                } else {
-                    this.show_find(false, window, cx)
-                }
-            }))
-            .on_action(cx.listener(|this, _: &FindReplace, window, cx| {
-                if this.find_open && this.replace_open {
-                    this.hide_find(window, cx)
-                } else {
-                    this.show_find(true, window, cx)
-                }
-            }))
-            .on_action(cx.listener(|this, _: &FindNext, window, cx| {
-                this.show_find(false, window, cx);
-                this.find_step(1, cx);
-            }))
-            .on_action(cx.listener(|this, _: &FindPrev, window, cx| {
-                this.show_find(false, window, cx);
-                this.find_step(-1, cx);
-            }))
-            .on_action(cx.listener(|this, _: &CloseFind, window, cx| {
-                this.title_bar.update(cx, |bar, cx| bar.close_all(cx));
-                if this.tag_modal {
-                    this.tag_modal = false;
-                    this.focus_handle.focus(window, cx);
-                    cx.notify();
-                } else if !this.suggestions.is_empty() {
-                    this.hide_suggestions(cx);
-                } else if this.find_open {
-                    this.hide_find(window, cx);
-                }
-            }))
-            .on_action(cx.listener(|this, _: &TagAdd, window, cx| this.tag_add(window, cx)))
-            .on_action(cx.listener(|this, _: &TagEdit, window, cx| this.tag_edit(window, cx)))
-            .on_action(cx.listener(|this, _: &FontIncrease, _, cx| this.change_font(10, cx)))
-            .on_action(cx.listener(|this, _: &FontDecrease, _, cx| this.change_font(-10, cx)))
-            .on_action(cx.listener(|this, _: &ModeView, window, cx| this.set_mode(Mode::View, window, cx)))
-            .on_action(cx.listener(|this, _: &ModeEdit, window, cx| this.set_mode(Mode::Edit, window, cx)))
-            .on_action(cx.listener(|this, _: &ModeSplit, window, cx| this.set_mode(Mode::Split, window, cx)))
-            .on_action(cx.listener(|this, _: &DocUndo, window, cx| this.undo(window, cx)))
-            .on_action(cx.listener(|this, _: &DocRedo, window, cx| this.redo(window, cx)))
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                // タグ入力中の上下キーで候補を選ぶ
-                if this.suggestions.is_empty() {
-                    return;
-                }
-                match event.keystroke.key.as_str() {
-                    "down" => this.move_suggestion(1, cx),
-                    "up" => this.move_suggestion(-1, cx),
-                    _ => {}
-                }
-            }))
-            .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| this.drop_files(paths, window, cx)));
+            .when(!has_modal, |d| {
+                d.on_action(cx.listener(|this, _: &Save, window, cx| {
+                    this.save(false, window, cx).detach();
+                }))
+                .on_action(cx.listener(|this, _: &SaveAs, window, cx| {
+                    this.save(true, window, cx).detach();
+                }))
+                .on_action(cx.listener(|this, _: &Reload, window, cx| this.reload(window, cx)))
+                .on_action(cx.listener(|this, _: &ExportPdf, window, cx| this.export_pdf(false, window, cx)))
+                .on_action(cx.listener(|this, _: &ExportHtml, window, cx| {
+                    this.open_export_html_modal(window, cx);
+                }))
+                .on_action(cx.listener(|this, _: &Print, window, cx| this.export_pdf(true, window, cx)))
+                .on_action(cx.listener(|this, _: &CopyMarkdown, _, cx| this.copy(0, cx)))
+                .on_action(cx.listener(|this, _: &CopyHtml, _, cx| this.copy(1, cx)))
+                .on_action(cx.listener(|this, _: &CopyPlainText, _, cx| this.copy(2, cx)))
+                .on_action(cx.listener(|this, _: &Find, window, cx| {
+                    if this.find_open {
+                        this.hide_find(window, cx)
+                    } else {
+                        this.show_find(false, window, cx)
+                    }
+                }))
+                .on_action(cx.listener(|this, _: &FindReplace, window, cx| {
+                    if this.find_open && this.replace_open {
+                        this.hide_find(window, cx)
+                    } else {
+                        this.show_find(true, window, cx)
+                    }
+                }))
+                .on_action(cx.listener(|this, _: &FindNext, window, cx| {
+                    this.show_find(false, window, cx);
+                    this.find_step(1, cx);
+                }))
+                .on_action(cx.listener(|this, _: &FindPrev, window, cx| {
+                    this.show_find(false, window, cx);
+                    this.find_step(-1, cx);
+                }))
+                .on_action(cx.listener(|this, _: &CloseFind, window, cx| {
+                    this.title_bar.update(cx, |bar, cx| bar.close_all(cx));
+                    if this.auto_scroll.is_some() {
+                        this.stop_auto_scroll(cx);
+                    } else if !this.suggestions.is_empty() {
+                        this.hide_suggestions(cx);
+                    } else if this.find_open {
+                        this.hide_find(window, cx);
+                    }
+                }))
+                .on_action(cx.listener(|this, _: &TagAdd, window, cx| this.tag_add(window, cx)))
+                .on_action(cx.listener(|this, _: &TagEdit, window, cx| this.tag_edit(window, cx)))
+                .on_action(cx.listener(|this, _: &FontIncrease, _, cx| this.change_font(10, cx)))
+                .on_action(cx.listener(|this, _: &FontDecrease, _, cx| this.change_font(-10, cx)))
+                .on_action(cx.listener(|this, _: &ModeView, window, cx| this.set_mode(Mode::View, window, cx)))
+                .on_action(cx.listener(|this, _: &ModeEdit, window, cx| this.set_mode(Mode::Edit, window, cx)))
+                .on_action(cx.listener(|this, _: &ModeSplit, window, cx| this.set_mode(Mode::Split, window, cx)))
+                .on_action(cx.listener(|this, _: &DocUndo, window, cx| this.undo(window, cx)))
+                .on_action(cx.listener(|this, _: &DocRedo, window, cx| this.redo(window, cx)))
+                .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                    if event.keystroke.key == "escape" && this.auto_scroll.is_some() {
+                        this.stop_auto_scroll(cx);
+                        return;
+                    }
+                    // タグ入力中の上下キーで候補を選ぶ
+                    if this.suggestions.is_empty() {
+                        return;
+                    }
+                    match event.keystroke.key.as_str() {
+                        "down" => this.move_suggestion(1, cx),
+                        "up" => this.move_suggestion(-1, cx),
+                        _ => {}
+                    }
+                }))
+                .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| this.drop_files(paths, window, cx)))
+            });
 
         let root = root.when(cfg!(target_os = "windows"), |d| d.child(self.title_bar.clone()));
 
@@ -1603,11 +2205,9 @@ impl Render for DocumentView {
                         .child(div().flex_1().h_full().min_w_0().child(body))
                         .when(self.tag_sidebar, |d| d.child(self.render_tag_sidebar(cx))),
                 )
-                .child(self.render_status_bar(window, cx))
-                .when(self.tag_modal, |d| d.child(self.render_tag_modal(cx)))
-                .when_some(self.export_dialog, |d, styled| d.child(self.render_export_dialog(styled, cx)))
-                .children(self.render_unsaved_modal(cx))
-                .child(self.history_settings.clone()),
+                .child(self.render_status_bar(window, cx)),
         )
+        .children(self.render_auto_scroll_overlay(cx))
+        .children(ui::modal_backdrop(window, cx))
     }
 }

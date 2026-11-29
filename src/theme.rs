@@ -162,6 +162,10 @@ pub fn apply_theme(window: Option<&mut Window>, cx: &mut App) {
         t.title_bar = p.bg2;
         t.title_bar_border = p.border;
         t.selection = p.link_tint(0.3);
+        t.scrollbar = gpui::transparent_black();
+        t.scrollbar_thumb = gray(0.45);
+        t.scrollbar_thumb_hover = gray(0.65);
+        t.scrollbar_mode = gpui::component::scroll::ScrollbarMode::Always;
         t.font_size = px(16.);
         // 旧版の編集欄は等幅14px
         t.mono_font_size = px(14.);

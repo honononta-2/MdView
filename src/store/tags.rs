@@ -1,6 +1,5 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
-use std::sync::Mutex;
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct TagEntry {
@@ -20,8 +19,6 @@ pub struct TagStore {
     data: TagData,
     file_path: PathBuf,
 }
-
-pub type TagState = Mutex<TagStore>;
 
 impl TagStore {
     pub fn load() -> Self {
@@ -112,21 +109,6 @@ impl TagStore {
         self.save();
     }
 
-    pub fn set_tags(&mut self, path: &str, tags: Vec<String>) {
-        if tags.is_empty() {
-            self.data.entries.retain(|e| e.path != path);
-        } else if let Some(entry) = self.find_entry_mut(path) {
-            entry.tags = tags;
-        } else {
-            self.data.entries.push(TagEntry {
-                path: path.to_string(),
-                tags,
-                memo: None,
-            });
-        }
-        self.save();
-    }
-
     pub fn get_tags(&self, path: &str) -> Vec<String> {
         self.data
             .entries
@@ -142,13 +124,6 @@ impl TagStore {
 
     pub fn delete_entry(&mut self, path: &str) {
         self.data.entries.retain(|e| e.path != path);
-        self.save();
-    }
-
-    pub fn relink(&mut self, old_path: &str, new_path: &str) {
-        if let Some(entry) = self.find_entry_mut(old_path) {
-            entry.path = new_path.to_string();
-        }
         self.save();
     }
 
@@ -176,42 +151,6 @@ impl TagStore {
             }
         }
         tags.into_iter().collect()
-    }
-
-    pub fn batch_add(&mut self, paths: &[String], tag: &str) {
-        for path in paths {
-            if let Some(entry) = self.data.entries.iter_mut().find(|e| e.path == *path) {
-                if !entry.tags.contains(&tag.to_string()) {
-                    entry.tags.push(tag.to_string());
-                }
-            } else {
-                self.data.entries.push(TagEntry {
-                    path: path.clone(),
-                    tags: vec![tag.to_string()],
-                    memo: None,
-                });
-            }
-        }
-        self.save();
-    }
-
-    pub fn rename_all(&mut self, old_name: &str, new_name: &str) {
-        for entry in &mut self.data.entries {
-            for tag in &mut entry.tags {
-                if tag == old_name {
-                    *tag = new_name.to_string();
-                }
-            }
-        }
-        self.save();
-    }
-
-    pub fn remove_all(&mut self, tag_name: &str) {
-        for entry in &mut self.data.entries {
-            entry.tags.retain(|t| t != tag_name);
-        }
-        self.data.entries.retain(|e| !e.tags.is_empty());
-        self.save();
     }
 
     pub fn get_counts(&self) -> Vec<(String, usize)> {

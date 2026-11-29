@@ -25,6 +25,12 @@ pub struct DocEntry {
     pub view: Entity<DocumentView>,
 }
 
+/// 親ウィンドウと子モーダルウィンドウの対応
+pub struct ModalLink {
+    pub parent: AnyWindowHandle,
+    pub modal: AnyWindowHandle,
+}
+
 /// アプリ全体の状態
 pub struct AppState {
     pub bridge: Bridge,
@@ -35,6 +41,7 @@ pub struct AppState {
     pub settings: Settings,
     pub home: Option<(WindowHandle<Root>, Entity<HomeView>)>,
     pub docs: Vec<DocEntry>,
+    pub modals: Vec<ModalLink>,
     pub watchers: HashMap<String, FileWatcher>,
     /// 常に最前面にしているウィンドウ
     pub always_on_top: std::collections::HashSet<WindowId>,
@@ -101,6 +108,7 @@ pub fn run(launch: LaunchRequest) {
             settings: Settings::load(),
             home: None,
             docs: Vec::new(),
+            modals: Vec::new(),
             watchers: HashMap::new(),
             always_on_top: Default::default(),
         });
@@ -291,7 +299,7 @@ pub fn open_document(
 
     {
         let state = AppState::get(cx);
-        let mut ws = WindowState::new(instance_id.clone(), doc_title.clone(), content.clone());
+        let mut ws = WindowState::new(doc_title.clone(), content.clone());
         if let Some(ref fp) = abs_file {
             ws.saved_path = Some(fp.clone());
             ws.path_disclosure = true;
@@ -383,7 +391,173 @@ pub fn refresh_home(cx: &mut App) {
     }
 }
 
+/// 指定した親ウィンドウの上に開いているモーダルウィンドウを返す
+pub fn modal_for(parent_id: WindowId, cx: &App) -> Option<AnyWindowHandle> {
+    AppState::get(cx)
+        .modals
+        .iter()
+        .find(|m| m.parent.window_id() == parent_id)
+        .map(|m| m.modal)
+}
+
+/// モーダルの親にする前面ウィンドウを返す
+pub fn active_parent_window(cx: &App) -> Option<AnyWindowHandle> {
+    let state = AppState::get(cx);
+    if let Some(active) = cx.active_window() {
+        let mut cur = active;
+        // 既にモーダルが前面にあれば一番下の親まで辿らず直近のウィンドウを返す
+        while let Some(child) = state.modals.iter().find(|m| m.parent.window_id() == cur.window_id()) {
+            cur = child.modal;
+        }
+        return Some(cur);
+    }
+    if let Some(doc) = state.docs.last() {
+        return Some(doc.window.into());
+    }
+    state.home.as_ref().map(|(w, _)| (*w).into())
+}
+
+/// 親ウィンドウを暗転・ロックして別ウィンドウのモーダルを開く
+pub fn open_modal<V: Render + Focusable>(
+    parent: AnyWindowHandle,
+    title: &str,
+    modal_size: Size<Pixels>,
+    resizable: bool,
+    cx: &mut App,
+    build: impl FnOnce(&mut Window, &mut Context<V>) -> V + 'static,
+) {
+    let title = title.to_string();
+    cx.defer(move |cx| {
+        if let Some(existing) = modal_for(parent.window_id(), cx) {
+            existing
+                .update(cx, |_, w, _| {
+                    w.activate_window();
+                    crate::platform::force_foreground(w);
+                })
+                .ok();
+            return;
+        }
+
+        let Ok((parent_bounds, display_id, parent_ptr)) = parent.update(cx, |_, w, cx| {
+            w.activate_window();
+            crate::platform::force_foreground(w);
+            (
+                w.bounds(),
+                w.display(cx).map(|d| d.id()),
+                crate::platform::ns_window_ptr(w),
+            )
+        }) else {
+            return;
+        };
+
+        let mut bounds = Bounds::centered_at(parent_bounds.center(), modal_size);
+        if let Some(disp) = display_id.and_then(|id| cx.find_display(id)).or_else(|| cx.primary_display()) {
+            let vb = disp.visible_bounds();
+            bounds.origin.x = bounds.origin.x.max(vb.left()).min((vb.right() - bounds.size.width).max(vb.left()));
+            bounds.origin.y = bounds.origin.y.max(vb.top()).min((vb.bottom() - bounds.size.height).max(vb.top()));
+        }
+
+        #[cfg(target_os = "windows")]
+        let kind = WindowKind::Dialog;
+        #[cfg(not(target_os = "windows"))]
+        let kind = WindowKind::Floating;
+
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            display_id,
+            titlebar: Some(TitlebarOptions {
+                title: Some(title.into()),
+                appears_transparent: false,
+                ..Default::default()
+            }),
+            kind,
+            is_resizable: resizable,
+            is_minimizable: false,
+            focus: true,
+            show: true,
+            window_min_size: resizable.then(|| size(px(360.), px(240.))),
+            app_id: Some("com.mdview.app".into()),
+            ..Default::default()
+        };
+
+        let Ok(modal) = cx.open_window(options, |window, cx| {
+            crate::platform::attach_child_window(parent_ptr, window);
+            let view = cx.new(|cx| build(window, cx));
+            let fh = view.focus_handle(cx);
+            window.focus(&fh, cx);
+            cx.new(|cx| Root::new(view, window, cx))
+        }) else {
+            return;
+        };
+
+        AppState::get_mut(cx).modals.push(ModalLink {
+            parent,
+            modal: modal.into(),
+        });
+        modal
+            .update(cx, |_, w, _| {
+                w.activate_window();
+                crate::platform::force_foreground(w);
+            })
+            .ok();
+        cx.refresh_windows();
+    });
+}
+
 fn on_window_closed(cx: &mut App, window_id: WindowId) {
+    // 親ウィンドウが閉じた場合は紐付くモーダルも閉じる
+    let orphan_modals: Vec<AnyWindowHandle> = {
+        let modals = &mut AppState::get_mut(cx).modals;
+        let mut orphans = Vec::new();
+        let mut i = 0;
+        while i < modals.len() {
+            if modals[i].parent.window_id() == window_id {
+                orphans.push(modals.remove(i).modal);
+            } else {
+                i += 1;
+            }
+        }
+        orphans
+    };
+    for m in orphan_modals {
+        m.update(cx, |_, w, _| w.remove_window()).ok();
+    }
+
+    // モーダルウィンドウが閉じた場合は親ウィンドウのロック・暗幕を解除してフォーカスを戻す
+    let closed_parents: Vec<AnyWindowHandle> = {
+        let modals = &mut AppState::get_mut(cx).modals;
+        let mut parents = Vec::new();
+        let mut i = 0;
+        while i < modals.len() {
+            if modals[i].modal.window_id() == window_id {
+                parents.push(modals.remove(i).parent);
+            } else {
+                i += 1;
+            }
+        }
+        parents
+    };
+    if !closed_parents.is_empty() {
+        for parent in closed_parents {
+            let doc_view = AppState::get(cx)
+                .docs
+                .iter()
+                .find(|d| d.window.window_id() == parent.window_id())
+                .map(|d| d.view.clone());
+            parent
+                .update(cx, |_, w, cx| {
+                    w.activate_window();
+                    crate::platform::force_foreground(w);
+                    if let Some(view) = doc_view {
+                        view.update(cx, |v, cx| v.restore_focus(w, cx));
+                    }
+                })
+                .ok();
+        }
+        cx.refresh_windows();
+        return;
+    }
+
     let state = AppState::get_mut(cx);
     state.always_on_top.remove(&window_id);
     if state.home.as_ref().map(|(w, _)| w.window_id()) == Some(window_id) {

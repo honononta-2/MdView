@@ -11,7 +11,7 @@ use crate::store::recent::RecentEntry;
 use crate::store::tags::TagEntry;
 use crate::theme::{gray, pal, rgba8, white, Palette};
 use crate::titlebar::TitleBar;
-use crate::ui::{self, HistorySettingsPanel};
+use crate::ui;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
@@ -20,20 +20,23 @@ enum Tab {
     History,
 }
 
-/// 履歴エントリの一覧モーダル
-struct EntryModal {
+/// 履歴エントリ一覧のモーダルウィンドウ
+struct HistoryEntryModal {
+    focus_handle: FocusHandle,
     file: HistoryFileMeta,
     entries: Vec<HistoryEntryMeta>,
     previews: HashMap<u64, EntryDiffPreview>,
     selected: Option<usize>,
 }
 
-/// 差分の詳細モーダル
-struct DiffModal {
+/// 差分の詳細モーダルウィンドウ
+struct HistoryDiffModal {
+    focus_handle: FocusHandle,
     lines: Result<Vec<DiffLine>, String>,
 }
 
 pub struct HomeView {
+    focus_handle: FocusHandle,
     tab: Tab,
     recent: Vec<RecentEntry>,
     tag_entries: Vec<TagEntry>,
@@ -46,9 +49,6 @@ pub struct HomeView {
     editing_memo: Option<String>,
     history_select: bool,
     history_selected: HashSet<String>,
-    entry_modal: Option<EntryModal>,
-    diff_modal: Option<DiffModal>,
-    history_settings: Entity<HistorySettingsPanel>,
     title_bar: Entity<TitleBar>,
     _subscriptions: Vec<Subscription>,
 }
@@ -70,7 +70,10 @@ impl HomeView {
             }),
         ];
         window.set_window_title("MdView");
+        let focus_handle = cx.focus_handle();
+        focus_handle.focus(window, cx);
         let mut this = Self {
+            focus_handle,
             tab: Tab::Home,
             recent: Vec::new(),
             tag_entries: Vec::new(),
@@ -83,9 +86,6 @@ impl HomeView {
             editing_memo: None,
             history_select: false,
             history_selected: HashSet::new(),
-            entry_modal: None,
-            diff_modal: None,
-            history_settings: cx.new(|cx| HistorySettingsPanel::new(window, cx)),
             title_bar: cx.new(|_| TitleBar::new("", true)),
             _subscriptions: subscriptions,
         };
@@ -105,10 +105,6 @@ impl HomeView {
         self.exists = state.tags.validate_paths().into_iter().collect();
         self.history_files = state.history.get_files();
         cx.notify();
-    }
-
-    pub fn show_history_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.history_settings.update(cx, |p, cx| p.show(window, cx));
     }
 
     /// ファイルを開き、開けたらホームを閉じる
@@ -135,26 +131,34 @@ impl HomeView {
         }
     }
 
-    fn open_entry_modal(&mut self, file: &HistoryFileMeta, cx: &mut Context<Self>) {
+    fn open_entry_modal(&mut self, file: &HistoryFileMeta, window: &mut Window, cx: &mut Context<Self>) {
         let Ok(entries) = history::get_entries(&file.file_hash) else { return };
         let previews = history::get_entry_previews(&file.file_hash).unwrap_or_default();
         // スナップショットを除き、保存済みは最初の1件だけ残す
         let deltas: Vec<HistoryEntryMeta> = entries.into_iter().filter(|e| e.entry_type != "snapshot").collect();
         let first_saved = deltas.iter().position(|e| e.saved);
-        let visible = deltas
+        let visible: Vec<HistoryEntryMeta> = deltas
             .into_iter()
             .enumerate()
             .filter(|(i, e)| !e.saved || Some(*i) == first_saved)
             .map(|(_, e)| e)
             .collect();
-        self.diff_modal = None;
-        self.entry_modal = Some(EntryModal {
-            file: file.clone(),
+        let display_name = if file.file_path.is_empty() {
+            t(cx, "ui.history_temp_file").to_string()
+        } else {
+            ui::file_name(&file.file_path)
+        };
+        let title = format!("{} - {}", t(cx, "ui.history_entry_modal_title"), display_name);
+        let parent = window.window_handle();
+        let file_meta = file.clone();
+        let preview_map: HashMap<u64, EntryDiffPreview> = previews.into_iter().map(|p| (p.timestamp, p)).collect();
+        app::open_modal(parent, &title, size(px(560.), px(480.)), true, cx, move |_, cx| HistoryEntryModal {
+            focus_handle: cx.focus_handle(),
+            file: file_meta,
             entries: visible,
-            previews: previews.into_iter().map(|p| (p.timestamp, p)).collect(),
+            previews: preview_map,
             selected: None,
         });
-        cx.notify();
     }
 
     // --- 共通部品 ---
@@ -191,6 +195,7 @@ impl HomeView {
         let (text, border, text2, danger_color) = (p.text, p.border, p.text2, p.danger);
         div()
             .id(id)
+            .group("home-icon-btn")
             .size(px(28.))
             .flex()
             .flex_shrink_0()
@@ -210,7 +215,17 @@ impl HomeView {
                     }
                 })
             })
-            .child(svg().path(format!("mdview/{}.svg", name)).size(px(14.)))
+            .child(
+                svg()
+                    .path(format!("mdview/{}.svg", name))
+                    .size(px(14.))
+                    .text_color(text2)
+                    .when(!disabled, |s| {
+                        s.group_hover("home-icon-btn", move |s| {
+                            s.text_color(if danger { danger_color } else { text })
+                        })
+                    }),
+            )
     }
 
     fn render_nav(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -219,6 +234,7 @@ impl HomeView {
             let active = this.tab == tab;
             div()
                 .id(id)
+                .group(id)
                 .size(px(40.))
                 .flex()
                 .flex_col()
@@ -234,7 +250,18 @@ impl HomeView {
                         d.text_color(p.text2).hover(|s| s.bg(gray(0.2)).text_color(p.text))
                     }
                 })
-                .child(svg().path(format!("mdview/{}.svg", name)).size(px(18.)))
+                .child(
+                    svg()
+                        .path(format!("mdview/{}.svg", name))
+                        .size(px(18.))
+                        .map(|s| {
+                            if active {
+                                s.text_color(p.link)
+                            } else {
+                                s.text_color(p.text2).group_hover(id, |s| s.text_color(p.text))
+                            }
+                        }),
+                )
                 .child(div().text_size(px(9.)).line_height(relative(1.)).child(label))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.tab = tab;
@@ -832,14 +859,14 @@ impl HomeView {
                                 cx.notify();
                             })))
                         })
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                        .on_click(cx.listener(move |this, _, window, cx| {
                             if this.history_select {
                                 if !this.history_selected.remove(&hash_sel) {
                                     this.history_selected.insert(hash_sel.clone());
                                 }
                                 cx.notify();
                             } else {
-                                this.open_entry_modal(&meta, cx);
+                                this.open_entry_modal(&meta, window, cx);
                             }
                         }))
                 })))
@@ -848,77 +875,78 @@ impl HomeView {
         div().flex().flex_col().size_full().child(header).children(toolbar).child(list)
     }
 
-    fn modal_header(title: SharedString, id: &'static str, p: &Palette) -> (Div, Stateful<Div>) {
-        let header = div()
+    fn render_status(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = pal(cx);
+        let bar = div()
             .flex()
             .items_center()
             .flex_shrink_0()
-            .gap(px(8.))
+            .gap(px(10.))
             .px(px(16.))
-            .py(px(12.))
-            .border_b_1()
+            .py(px(3.))
+            .bg(p.bg2)
+            .border_t_1()
             .border_color(p.border)
-            .child(div().flex_1().min_w_0().truncate().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(title));
-        let (danger, text2) = (p.danger, p.text2);
-        let close = div()
-            .id(id)
-            .px(px(6.))
-            .py(px(2.))
-            .rounded(px(4.))
-            .text_size(px(14.))
-            .line_height(relative(1.))
-            .text_color(text2)
-            .cursor_pointer()
-            .hover(move |s| s.text_color(danger).bg(gray(0.15)))
-            .child("×");
-        (header, close)
+            .text_size(px(11.))
+            .text_color(p.text2);
+        match self.tab {
+            Tab::Home => bar.child(tf(cx, "ui.tm_count", "count", self.recent.len())),
+            Tab::Tags => bar
+                .child(tf(cx, "ui.tm_count", "count", self.filtered_tag_entries(cx).len()))
+                .child(div().flex_1())
+                .child(tf(cx, "ui.tag_count", "count", self.tag_counts.len())),
+            Tab::History => bar.child(tf(cx, "ui.tm_count", "count", self.history_files.len())),
+        }
     }
+}
 
-    fn footer_btn(id: &'static str, label: SharedString, primary: bool, disabled: bool, p: &Palette) -> Stateful<Div> {
-        let (link, border, text) = (p.link, p.border, p.text);
-        div()
-            .id(id)
-            .px(px(12.))
-            .py(px(5.))
-            .rounded(px(6.))
-            .border_1()
-            .text_size(px(12.))
-            .whitespace_nowrap()
-            .map(|d| {
-                if primary {
-                    d.bg(link).text_color(white()).border_color(link)
-                } else {
-                    d.border_color(border).text_color(text)
-                }
-            })
-            .when(disabled, |d| d.opacity(0.4))
-            .when(!disabled, |d| {
-                d.cursor_pointer().hover(move |s| if primary { s.opacity(0.85) } else { s.bg(gray(0.15)) })
-            })
-            .child(label)
+fn footer_btn(id: &'static str, label: SharedString, primary: bool, disabled: bool, p: &Palette) -> Stateful<Div> {
+    let (link, border, text) = (p.link, p.border, p.text);
+    div()
+        .id(id)
+        .px(px(12.))
+        .py(px(5.))
+        .rounded(px(6.))
+        .border_1()
+        .text_size(px(12.))
+        .whitespace_nowrap()
+        .map(|d| {
+            if primary {
+                d.bg(link).text_color(white()).border_color(link)
+            } else {
+                d.border_color(border).text_color(text)
+            }
+        })
+        .when(disabled, |d| d.opacity(0.4))
+        .when(!disabled, |d| {
+            d.cursor_pointer().hover(move |s| if primary { s.opacity(0.85) } else { s.bg(gray(0.15)) })
+        })
+        .child(label)
+}
+
+impl Focusable for HistoryEntryModal {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
     }
+}
 
-    fn render_entry_modal(&self, window: &Window, cx: &mut Context<Self>) -> Option<impl IntoElement> {
-        let modal = self.entry_modal.as_ref()?;
+impl Render for HistoryEntryModal {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = pal(cx);
-        let display_name = if modal.file.file_path.is_empty() {
-            t(cx, "ui.history_temp_file").to_string()
+        let has_child_modal = app::modal_for(window.window_handle().window_id(), cx).is_some();
+        let saved_label = if p.dark {
+            (rgba8(63, 185, 80, 0.15), p.diff_insert_text())
         } else {
-            ui::file_name(&modal.file.file_path)
+            (rgba8(26, 127, 55, 0.12), p.diff_insert_text())
         };
-        let (header, close) = Self::modal_header(format!("{} - {}", t(cx, "ui.history_entry_modal_title"), display_name).into(), "entry-close", &p);
-        let header = header.child(close.on_click(cx.listener(|this, _, _, cx| {
-            this.entry_modal = None;
-            this.diff_modal = None;
-            cx.notify();
-        })));
-
-        let saved_label = if p.dark { (rgba8(63, 185, 80, 0.15), p.diff_insert_text()) } else { (rgba8(26, 127, 55, 0.12), p.diff_insert_text()) };
-        let rows = modal.entries.iter().enumerate().map(|(i, entry)| {
-            let selected = modal.selected == Some(i);
+        let rows = self.entries.iter().enumerate().map(|(i, entry)| {
+            let selected = self.selected == Some(i);
             let ts = entry.timestamp;
-            let hash = modal.file.file_hash.clone();
-            let preview = (!entry.saved).then(|| modal.previews.get(&ts)).flatten().filter(|pv| !pv.preview_lines.is_empty());
+            let hash = self.file.file_hash.clone();
+            let preview = (!entry.saved)
+                .then(|| self.previews.get(&ts))
+                .flatten()
+                .filter(|pv| !pv.preview_lines.is_empty());
             div()
                 .id(("entry", i))
                 .flex()
@@ -966,44 +994,53 @@ impl HomeView {
                             .cursor_pointer()
                             .hover(|s| s.bg(gray(0.15)).text_color(p.text))
                             .child(t(cx, "ui.history_diff_btn"))
-                            .on_click(cx.listener(move |this, _, _, cx| {
+                            .on_click(cx.listener(move |_, _, window, cx| {
                                 cx.stop_propagation();
-                                this.diff_modal = Some(DiffModal {
-                                    lines: history::get_entry_diff(&hash, ts).map(|d| d.diff_lines),
+                                let lines = history::get_entry_diff(&hash, ts).map(|d| d.diff_lines);
+                                let title = t(cx, "ui.history_diff_title");
+                                let parent = window.window_handle();
+                                app::open_modal(parent, &title, size(px(620.), px(480.)), true, cx, move |_, cx| HistoryDiffModal {
+                                    focus_handle: cx.focus_handle(),
+                                    lines,
                                 });
-                                cx.notify();
                             })),
                     )
                 })
                 .when_some(preview, |d, preview| {
-                    d.child(div().w_full().flex().flex_col().gap(px(1.)).mt(px(2.)).children(preview.preview_lines.iter().map(|line| {
-                        let delete = line.op == "delete";
+                    d.child(
                         div()
-                            .px(px(6.))
-                            .py(px(1.))
-                            .rounded(px(2.))
-                            .font_family(Palette::mono())
-                            .text_size(px(11.))
-                            .truncate()
-                            .map(|d| {
-                                if delete {
-                                    d.bg(rgba8(209, 36, 47, 0.12)).text_color(p.diff_delete_text())
-                                } else {
-                                    d.bg(rgba8(63, 185, 80, 0.12)).text_color(p.diff_insert_text())
-                                }
-                            })
-                            .child(format!("{} {}", if delete { "-" } else { "+" }, line.text))
-                    })))
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .gap(px(1.))
+                            .mt(px(2.))
+                            .children(preview.preview_lines.iter().map(|line| {
+                                let delete = line.op == "delete";
+                                div()
+                                    .px(px(6.))
+                                    .py(px(1.))
+                                    .rounded(px(2.))
+                                    .font_family(Palette::mono())
+                                    .text_size(px(11.))
+                                    .truncate()
+                                    .map(|d| {
+                                        if delete {
+                                            d.bg(rgba8(209, 36, 47, 0.12)).text_color(p.diff_delete_text())
+                                        } else {
+                                            d.bg(rgba8(63, 185, 80, 0.12)).text_color(p.diff_insert_text())
+                                        }
+                                    })
+                                    .child(format!("{} {}", if delete { "-" } else { "+" }, line.text))
+                            })),
+                    )
                 })
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    if let Some(m) = this.entry_modal.as_mut() {
-                        m.selected = if m.selected == Some(i) { None } else { Some(i) };
-                    }
+                    this.selected = if this.selected == Some(i) { None } else { Some(i) };
                     cx.notify();
                 }))
         });
 
-        let selected_entry = modal.selected.and_then(|i| modal.entries.get(i));
+        let selected_entry = self.selected.and_then(|i| self.entries.get(i));
         let can_open_file = selected_entry.map_or(false, |e| e.saved && !e.file_path.is_empty());
         let can_open_temp = selected_entry.is_some();
         let footer = div()
@@ -1014,134 +1051,129 @@ impl HomeView {
             .py(px(12.))
             .border_t_1()
             .border_color(p.border)
-            .child(Self::footer_btn("entry-open-file", t(cx, "ui.history_open_file"), true, !can_open_file, &p).when(can_open_file, |d| {
-                d.on_click(cx.listener(|this, _, _, cx| {
-                    let path = this
-                        .entry_modal
-                        .as_ref()
-                        .and_then(|m| m.selected.and_then(|i| m.entries.get(i)))
-                        .map(|e| e.file_path.clone());
+            .child(footer_btn("entry-open-file", t(cx, "ui.history_open_file"), true, !can_open_file, &p).when(can_open_file, |d| {
+                d.on_click(cx.listener(|this, _, window, cx| {
+                    let path = this.selected.and_then(|i| this.entries.get(i)).map(|e| e.file_path.clone());
                     if let Some(path) = path {
-                        this.open_path(&path, cx);
+                        window.remove_window();
+                        cx.defer(move |cx| {
+                            if app::open_document(None, Some(path), None, None, cx).is_ok() {
+                                app::close_home(cx);
+                            }
+                        });
                     }
                 }))
             }))
-            .child(Self::footer_btn("entry-open-temp", t(cx, "ui.history_open_as_temp"), false, !can_open_temp, &p).when(can_open_temp, |d| {
-                d.on_click(cx.listener(|this, _, _, cx| {
+            .child(footer_btn("entry-open-temp", t(cx, "ui.history_open_as_temp"), false, !can_open_temp, &p).when(can_open_temp, |d| {
+                d.on_click(cx.listener(|this, _, window, cx| {
                     let target = this
-                        .entry_modal
-                        .as_ref()
-                        .and_then(|m| m.selected.and_then(|i| m.entries.get(i)).map(|e| (m.file.file_hash.clone(), e.timestamp)));
+                        .selected
+                        .and_then(|i| this.entries.get(i).map(|e| (this.file.file_hash.clone(), e.timestamp)));
                     if let Some((hash, ts)) = target {
                         match history::restore_at(&hash, ts) {
                             Ok(body) => {
-                                let _ = app::open_document(None, None, Some(body), None, cx);
+                                window.remove_window();
+                                cx.defer(move |cx| {
+                                    let _ = app::open_document(None, None, Some(body), None, cx);
+                                });
                             }
                             Err(e) => eprintln!("mdview: History restore failed: {}", e),
                         }
                     }
                 }))
+            }))
+            .child(div().flex_1())
+            .child(footer_btn("entry-close-btn", t(cx, "ui.history_diff_close"), false, false, &p).on_click(|_, window, _| {
+                window.remove_window();
             }));
 
-        let height = window.viewport_size().height * 0.7;
-        Some(
-            div()
-                .absolute()
-                .top_0()
-                .left_0()
-                .size_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .occlude()
-                .bg(rgba8(0, 0, 0, 0.5))
-                .child(
-                    ui::modal_box(560., cx).h(height).child(header).child(
-                        div()
-                            .id("history-entry-list")
-                            .flex()
-                            .flex_col()
-                            .flex_1()
-                            .min_h_0()
-                            .overflow_y_scroll()
-                            .gap(px(4.))
-                            .px(px(16.))
-                            .pt(px(8.))
-                            .children(rows),
-                    )
-                    .child(footer),
-                ),
-        )
+        div()
+            .id("history-entry-modal")
+            .track_focus(&self.focus_handle)
+            .relative()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(p.bg)
+            .text_color(p.text)
+            .on_key_down(move |event: &KeyDownEvent, window, _| {
+                if !has_child_modal && event.keystroke.key == "escape" {
+                    window.remove_window();
+                }
+            })
+            .child(
+                div()
+                    .id("history-entry-list")
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .gap(px(4.))
+                    .px(px(16.))
+                    .py(px(12.))
+                    .children(rows),
+            )
+            .child(footer)
+            .children(ui::modal_backdrop(window, cx))
     }
+}
 
-    fn render_diff_modal(&self, window: &Window, cx: &mut Context<Self>) -> Option<impl IntoElement> {
-        let modal = self.diff_modal.as_ref()?;
+impl Focusable for HistoryDiffModal {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl Render for HistoryDiffModal {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = pal(cx);
-        let (header, close) = Self::modal_header(t(cx, "ui.history_diff_title"), "diff-close", &p);
-        let header = header.child(close.on_click(cx.listener(|this, _, _, cx| {
-            this.diff_modal = None;
-            cx.notify();
-        })));
-        let content = div().id("history-diff-content").flex_1().min_h_0().overflow_y_scroll().map(|d| match &modal.lines {
-            Ok(lines) => d.child(ui::diff_lines(lines, usize::MAX, cx)),
+        let content = div().id("history-diff-content").flex_1().min_h_0().overflow_y_scroll().map(|d| match &self.lines {
+            Ok(lines) => d.py(px(8.)).child(ui::diff_lines(lines, usize::MAX, cx)),
             Err(e) => d.p(px(24.)).text_color(p.danger).child(e.clone()),
         });
         let footer = div()
             .flex()
             .flex_shrink_0()
+            .justify_end()
             .gap(px(8.))
             .px(px(16.))
             .py(px(12.))
             .border_t_1()
             .border_color(p.border)
-            .child(Self::footer_btn("diff-close-btn", t(cx, "ui.history_diff_close"), false, false, &p).on_click(cx.listener(|this, _, _, cx| {
-                this.diff_modal = None;
-                cx.notify();
-            })));
-        let max_height = window.viewport_size().height * 0.7;
-        Some(
-            div()
-                .absolute()
-                .top_0()
-                .left_0()
-                .size_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .occlude()
-                .bg(rgba8(0, 0, 0, 0.5))
-                .child(ui::modal_box(620., cx).max_h(max_height).child(header).child(content).child(footer)),
-        )
-    }
-
-    fn render_status(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = pal(cx);
-        let bar = div()
+            .child(footer_btn("diff-close-btn", t(cx, "ui.history_diff_close"), false, false, &p).on_click(|_, window, _| {
+                window.remove_window();
+            }));
+        div()
+            .id("history-diff-modal")
+            .track_focus(&self.focus_handle)
+            .relative()
+            .size_full()
             .flex()
-            .items_center()
-            .flex_shrink_0()
-            .gap(px(10.))
-            .px(px(16.))
-            .py(px(3.))
-            .bg(p.bg2)
-            .border_t_1()
-            .border_color(p.border)
-            .text_size(px(11.))
-            .text_color(p.text2);
-        match self.tab {
-            Tab::Home => bar.child(tf(cx, "ui.tm_count", "count", self.recent.len())),
-            Tab::Tags => bar
-                .child(tf(cx, "ui.tm_count", "count", self.filtered_tag_entries(cx).len()))
-                .child(div().flex_1())
-                .child(tf(cx, "ui.tag_count", "count", self.tag_counts.len())),
-            Tab::History => bar.child(tf(cx, "ui.tm_count", "count", self.history_files.len())),
-        }
+            .flex_col()
+            .bg(p.bg)
+            .text_color(p.text)
+            .on_key_down(|event: &KeyDownEvent, window, _| {
+                if event.keystroke.key == "escape" {
+                    window.remove_window();
+                }
+            })
+            .child(content)
+            .child(footer)
+            .children(ui::modal_backdrop(window, cx))
+    }
+}
+
+impl Focusable for HomeView {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
     }
 }
 
 impl Render for HomeView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = pal(cx);
+        let has_modal = app::modal_for(window.window_handle().window_id(), cx).is_some();
         let body = match self.tab {
             Tab::Home => self.render_home_tab(cx),
             Tab::Tags => self.render_tags_tab(cx),
@@ -1150,12 +1182,17 @@ impl Render for HomeView {
         div()
             .id("home")
             .key_context("Home")
+            .track_focus(&self.focus_handle)
+            .relative()
             .flex()
             .flex_col()
             .size_full()
             .bg(p.bg)
             .text_color(p.text)
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                if has_modal {
+                    return;
+                }
                 if event.keystroke.key == "escape" {
                     this.title_bar.update(cx, |bar, cx| bar.close_all(cx));
                     this.cancel_memo(window, cx);
@@ -1177,10 +1214,8 @@ impl Render for HomeView {
                             .child(self.render_nav(cx))
                             .child(div().flex_1().min_w_0().h_full().child(body)),
                     )
-                    .child(self.render_status(cx))
-                    .children(self.render_entry_modal(window, cx))
-                    .children(self.render_diff_modal(window, cx))
-                    .child(self.history_settings.clone()),
+                    .child(self.render_status(cx)),
             )
+            .children(ui::modal_backdrop(window, cx))
     }
 }

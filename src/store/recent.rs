@@ -1,6 +1,5 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
-use std::sync::Mutex;
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct RecentEntry {
@@ -20,8 +19,6 @@ pub struct RecentStore {
     file_path: PathBuf,
     max_entries: usize,
 }
-
-pub type RecentState = Mutex<RecentStore>;
 
 impl RecentStore {
     pub fn load() -> Self {
@@ -104,11 +101,6 @@ impl RecentStore {
 
     pub fn remove(&mut self, path: &str) {
         self.data.entries.retain(|e| e.path != path);
-        self.save();
-    }
-
-    pub fn clear(&mut self) {
-        self.data.entries.clear();
         self.save();
     }
 

@@ -1,6 +1,4 @@
-use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Mutex;
 
 const JA: &str = include_str!("../../locales/ja.json");
 const EN: &str = include_str!("../../locales/en.json");
@@ -16,8 +14,6 @@ pub struct I18n {
     translations: serde_json::Value,
     locale: Locale,
 }
-
-pub type I18nState = Mutex<I18n>;
 
 impl I18n {
     pub fn new() -> Self {
@@ -68,14 +64,6 @@ impl I18n {
         }
         current.as_str().map(|s| s.to_string()).unwrap_or_else(|| key.to_string())
     }
-
-    /// フロントエンド用に全翻訳をフラットマップとして返す
-    pub fn flat_map(&self) -> HashMap<String, String> {
-        let mut map = HashMap::new();
-        flatten(&self.translations, String::new(), &mut map);
-        map
-    }
-
 }
 
 /// `source`から`target`に不足しているキーを再帰的に補完する。
@@ -99,25 +87,6 @@ fn deep_fill_missing(target: &mut serde_json::Value, source: &serde_json::Value)
         }
     }
     changed
-}
-
-fn flatten(value: &serde_json::Value, prefix: String, map: &mut HashMap<String, String>) {
-    match value {
-        serde_json::Value::Object(obj) => {
-            for (k, v) in obj {
-                let key = if prefix.is_empty() {
-                    k.clone()
-                } else {
-                    format!("{}.{}", prefix, k)
-                };
-                flatten(v, key, map);
-            }
-        }
-        serde_json::Value::String(s) => {
-            map.insert(prefix, s.clone());
-        }
-        _ => {}
-    }
 }
 
 fn config_dir() -> PathBuf {

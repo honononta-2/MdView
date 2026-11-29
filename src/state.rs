@@ -3,8 +3,6 @@ use std::sync::{Arc, Mutex};
 
 /// ウィンドウごとのドキュメント状態で、IPC・監視スレッドとUIで共有する
 pub struct WindowState {
-    /// IPC用のインスタンスID
-    pub instance_id: String,
     /// 現在のMarkdown本文
     pub current_content: String,
     /// 最後に保存した時点の本文でdirty判定の基準値
@@ -20,9 +18,8 @@ pub struct WindowState {
 }
 
 impl WindowState {
-    pub fn new(instance_id: String, title: String, content: String) -> Self {
+    pub fn new(title: String, content: String) -> Self {
         Self {
-            instance_id,
             saved_content: content.clone(),
             current_content: content,
             title,

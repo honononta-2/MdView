@@ -57,6 +57,61 @@ pub fn set_always_on_top(window: &Window, on: bool) {
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 pub fn set_always_on_top(_window: &Window, _on: bool) {}
 
+/// ウィンドウのNSWindowポインタを取得する
+#[cfg(target_os = "macos")]
+pub fn ns_window_ptr(window: &Window) -> usize {
+    use objc2::msg_send;
+    use objc2::runtime::AnyObject;
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    let Ok(handle) = HasWindowHandle::window_handle(window) else {
+        return 0;
+    };
+    if let RawWindowHandle::AppKit(appkit) = handle.as_raw() {
+        unsafe {
+            let view = appkit.ns_view.as_ptr() as *mut AnyObject;
+            let win: *mut AnyObject = msg_send![view, window];
+            return win as usize;
+        }
+    }
+    0
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn ns_window_ptr(_window: &Window) -> usize {
+    0
+}
+
+/// モーダルウィンドウを親ウィンドウの子として前面に紐付ける
+#[cfg(target_os = "macos")]
+pub fn attach_child_window(parent_ns_window: usize, child: &Window) {
+    use objc2::msg_send;
+    use objc2::runtime::AnyObject;
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    if parent_ns_window == 0 {
+        return;
+    }
+    let Ok(c_handle) = HasWindowHandle::window_handle(child) else {
+        return;
+    };
+    if let RawWindowHandle::AppKit(c_appkit) = c_handle.as_raw() {
+        unsafe {
+            let p_win = parent_ns_window as *mut AnyObject;
+            let c_view = c_appkit.ns_view.as_ptr() as *mut AnyObject;
+            let c_win: *mut AnyObject = msg_send![c_view, window];
+            if !c_win.is_null() && p_win != c_win {
+                // NSWindowAbove = 1
+                let ordered: isize = 1;
+                let () = msg_send![p_win, addChildWindow: c_win, ordered: ordered];
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn attach_child_window(_parent_ns_window: usize, _child: &Window) {}
+
 /// バンドル外から起動してもDockにアプリのアイコンを出す
 #[cfg(target_os = "macos")]
 pub fn set_dock_icon() {

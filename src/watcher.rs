@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -11,9 +10,6 @@ pub struct FileWatcher {
     _debouncer: Option<notify_debouncer_mini::Debouncer<notify::RecommendedWatcher>>,
     watched_path: Mutex<Option<String>>,
 }
-
-/// ウィンドウラベル → FileWatcher
-pub type FileWatchers = Mutex<HashMap<String, FileWatcher>>;
 
 impl FileWatcher {
     pub fn new() -> Self {

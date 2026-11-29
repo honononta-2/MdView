@@ -77,21 +77,8 @@ pub fn init(cx: &mut App) {
         }
     });
     cx.on_action(|_: &HistorySettings, cx| {
-        // 前面のウィンドウに設定パネルを出す
-        let docs: Vec<_> = AppState::get(cx).docs.iter().map(|d| (d.window, d.view.clone())).collect();
-        let active = cx.active_window();
-        for (window, view) in docs {
-            if Some(window.window_id()) == active.map(|w| w.window_id()) {
-                window
-                    .update(cx, |_, window, cx| view.update(cx, |v, cx| v.show_history_settings(window, cx)))
-                    .ok();
-                return;
-            }
-        }
-        if let Some((window, view)) = AppState::get(cx).home.clone() {
-            window
-                .update(cx, |_, window, cx| view.update(cx, |v, cx| v.show_history_settings(window, cx)))
-                .ok();
+        if let Some(parent) = app::active_parent_window(cx) {
+            crate::ui::open_history_settings(parent, cx);
         }
     });
     cx.on_action(|_: &Hide, cx| cx.hide());
@@ -258,6 +245,12 @@ fn build_menus(cx: &App) -> Vec<Menu> {
 
 /// Aboutウィンドウを開く
 fn open_about(cx: &mut App) {
+    if let Some(parent) = app::active_parent_window(cx) {
+        app::open_modal(parent, "About MdView", size(px(500.), px(360.)), false, cx, |_, cx| {
+            crate::ui::AboutView::new(cx)
+        });
+        return;
+    }
     let bounds = Bounds::centered(None, size(px(500.), px(400.)), cx);
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -269,7 +262,7 @@ fn open_about(cx: &mut App) {
         ..Default::default()
     };
     cx.open_window(options, |window, cx| {
-        let view = cx.new(|_| crate::ui::AboutView);
+        let view = cx.new(|cx| crate::ui::AboutView::new(cx));
         cx.new(|cx| gpui::component::Root::new(view, window, cx))
     })
     .ok();

@@ -12,7 +12,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
@@ -21,9 +21,19 @@ jobs:
         uses: swatinem/rust-cache@v2
 
       - name: Enable MSVC environment
-        uses: ilammy/msvc-dev-cmd@v1
-        with:
-          arch: x64
+        shell: pwsh
+        run: |
+          $before = @{}
+          Get-ChildItem env: | ForEach-Object { $before[$_.Name] = $_.Value }
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vsPath) { throw "Visual Studio installation not found" }
+          Import-Module "$vsPath\Common7\Tools\Microsoft.VisualStudio.DevShell.dll"
+          Enter-VsDevShell -VsInstallPath $vsPath -SkipAutomaticLocation -DevCmdArguments "-arch=x64 -host_arch=x64 -no_logo"
+          Get-ChildItem env: | Where-Object { $before[$_.Name] -cne $_.Value } | ForEach-Object {
+            $delim = "EOF_$([guid]::NewGuid().ToString('N'))"
+            Add-Content -LiteralPath $env:GITHUB_ENV -Value "$($_.Name)<<$delim`n$($_.Value)`n$delim"
+          }
 
       - name: Set up NSIS
         uses: nsis-dev/setup-nsis@v1
@@ -47,7 +57,7 @@ jobs:
           makensis "/DVERSION=${{ steps.meta.outputs.version }}" "/DOUTFILE=..\..\dist\MdView-${{ steps.meta.outputs.version }}-x64-setup.exe" installer\windows\installer.nsi
 
       - name: Upload Windows installer
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: mdview-windows-installer
           path: dist/*.exe
@@ -57,7 +67,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
@@ -89,7 +99,7 @@ jobs:
           hdiutil create -volname "MdView" -srcfolder staging -ov -format UDZO "dist/MdView-${VERSION}-arm64.dmg"
 
       - name: Upload macOS installer
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: mdview-macos-installer
           path: dist/*.dmg
@@ -102,7 +112,7 @@ jobs:
       contents: write
     steps:
       - name: Download installers
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: release-assets
           merge-multiple: true

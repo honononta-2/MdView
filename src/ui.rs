@@ -8,53 +8,187 @@ use crate::store::history::{DiffLine, HistoryConfig};
 use crate::theme::{gray, pal, rgba8, white, Palette};
 
 /// Aboutウィンドウの中身
-pub struct AboutView;
+pub struct AboutView {
+    focus_handle: FocusHandle,
+}
+
+impl AboutView {
+    pub fn new(cx: &mut Context<Self>) -> Self {
+        Self {
+            focus_handle: cx.focus_handle(),
+        }
+    }
+}
+
+impl Focusable for AboutView {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
 
 impl Render for AboutView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = pal(cx);
         let text = format!(
             "# MdView\n\n**Version {}**\n\nMarkdown viewer for the AI age.\n\n---\n\n- License: MIT\n",
             env!("CARGO_PKG_VERSION")
         );
         div()
+            .id("about-view")
+            .track_focus(&self.focus_handle)
+            .relative()
             .size_full()
             .bg(p.bg)
             .text_color(p.text)
             .px(px(32.))
             .py(px(24.))
+            .on_key_down(|event: &KeyDownEvent, window, _| {
+                if event.keystroke.key == "escape" {
+                    window.remove_window();
+                }
+            })
             .child(gpui::component::text::TextView::markdown("about", text))
+            .children(modal_backdrop(window, cx))
     }
 }
 
-/// モーダル背後の暗幕。中身は中央に置く
-pub fn overlay(cx: &App) -> Div {
-    div()
-        .absolute()
-        .top_0()
-        .left_0()
-        .size_full()
-        .flex()
-        .items_center()
-        .justify_center()
-        .occlude()
-        .bg(pal(cx).overlay())
+/// 子モーダルウィンドウが開いている間、親ウィンドウ全体を暗くして操作を遮断する暗幕
+pub fn modal_backdrop(window: &Window, cx: &App) -> Option<Stateful<Div>> {
+    let modal = crate::app::modal_for(window.window_handle().window_id(), cx)?;
+    Some(
+        div()
+            .id("modal-backdrop")
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .occlude()
+            .bg(pal(cx).overlay())
+            .on_any_mouse_down(move |_, _, cx| {
+                cx.stop_propagation();
+                modal
+                    .update(cx, |_, w, _| {
+                        w.activate_window();
+                        crate::platform::force_foreground(w);
+                    })
+                    .ok();
+            })
+            .on_scroll(|_, _, cx| {
+                cx.stop_propagation();
+            }),
+    )
 }
 
-/// 旧版のモーダルと同じ枠
-pub fn modal_box(width: f32, cx: &App) -> Div {
-    let p = pal(cx);
-    div()
-        .w(px(width))
-        .flex()
-        .flex_col()
-        .occlude()
-        .bg(p.bg)
-        .text_color(p.text)
-        .border_1()
-        .border_color(p.border)
-        .rounded(px(8.))
-        .shadow_lg()
+/// 汎用確認・通知モーダルウィンドウ
+pub struct PromptModal {
+    focus_handle: FocusHandle,
+    message: SharedString,
+    detail: Option<SharedString>,
+    buttons: Vec<(SharedString, bool)>,
+    cancel_index: Option<usize>,
+    on_select: Option<Box<dyn FnOnce(usize, &mut App)>>,
+}
+
+impl PromptModal {
+    fn choose(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let cb = self.on_select.take();
+        window.remove_window();
+        if let Some(cb) = cb {
+            cx.defer(move |cx| cb(index, cx));
+        }
+    }
+}
+
+impl Focusable for PromptModal {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl Render for PromptModal {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = pal(cx);
+        let cancel_index = self.cancel_index;
+        div()
+            .id("prompt-modal")
+            .track_focus(&self.focus_handle)
+            .relative()
+            .size_full()
+            .flex()
+            .flex_col()
+            .justify_between()
+            .p(px(20.))
+            .bg(p.bg)
+            .text_color(p.text)
+            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                match event.keystroke.key.as_str() {
+                    "escape" => {
+                        if let Some(idx) = cancel_index {
+                            this.choose(idx, window, cx);
+                        } else {
+                            window.remove_window();
+                        }
+                    }
+                    "enter" => {
+                        if !this.buttons.is_empty() {
+                            this.choose(0, window, cx);
+                        }
+                    }
+                    _ => {}
+                }
+            }))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .text_size(px(14.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .line_height(relative(1.5))
+                            .child(self.message.clone()),
+                    )
+                    .when_some(self.detail.clone(), |d, detail| {
+                        d.child(div().text_size(px(12.)).line_height(relative(1.4)).text_color(p.text2).child(detail))
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap(px(8.))
+                    .mt(px(16.))
+                    .children(self.buttons.iter().enumerate().map(|(i, (label, primary))| {
+                        modal_btn(("prompt-btn", i), label.clone(), *primary, cx)
+                            .on_click(cx.listener(move |this, _, window, cx| this.choose(i, window, cx)))
+                    })),
+            )
+            .children(modal_backdrop(window, cx))
+    }
+}
+
+/// 確認・案内・エラー用の別ウィンドウモーダルを開く
+pub fn open_prompt(
+    parent: AnyWindowHandle,
+    title: &str,
+    message: impl Into<SharedString>,
+    detail: Option<SharedString>,
+    buttons: Vec<(SharedString, bool)>,
+    cancel_index: Option<usize>,
+    cx: &mut App,
+    on_select: impl FnOnce(usize, &mut App) + 'static,
+) {
+    let message = message.into();
+    let h = if detail.is_some() { 200. } else { 160. };
+    crate::app::open_modal(parent, title, size(px(420.), px(h)), false, cx, move |_, cx| PromptModal {
+        focus_handle: cx.focus_handle(),
+        message,
+        detail,
+        buttons,
+        cancel_index,
+        on_select: Some(Box::new(on_select)),
+    });
 }
 
 /// モーダルのボタン。primaryはリンク色の枠と文字にする
@@ -130,28 +264,24 @@ pub fn diff_lines(lines: &[DiffLine], limit: usize, cx: &App) -> Div {
         }))
 }
 
-/// 履歴設定パネル
-pub struct HistorySettingsPanel {
-    pub visible: bool,
+/// 履歴設定モーダルウィンドウ
+pub struct HistorySettingsModal {
+    focus_handle: FocusHandle,
     config: HistoryConfig,
     interval: Entity<InputState>,
 }
 
-impl HistorySettingsPanel {
-    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+impl HistorySettingsModal {
+    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let config = AppState::get(cx).history.config().clone();
+        let value = config.snapshot_interval.to_string();
+        let interval = cx.new(|cx| InputState::new(window, cx));
+        interval.update(cx, |i, cx| i.set_value(value, window, cx));
         Self {
-            visible: false,
-            config: HistoryConfig::default(),
-            interval: cx.new(|cx| InputState::new(window, cx)),
+            focus_handle: cx.focus_handle(),
+            config,
+            interval,
         }
-    }
-
-    pub fn show(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.config = AppState::get(cx).history.config().clone();
-        let value = self.config.snapshot_interval.to_string();
-        self.interval.update(cx, |i, cx| i.set_value(value, window, cx));
-        self.visible = true;
-        cx.notify();
     }
 
     fn check_row(
@@ -181,71 +311,97 @@ impl HistorySettingsPanel {
     }
 }
 
-impl Render for HistorySettingsPanel {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if !self.visible {
-            return div().into_any_element();
-        }
+impl Focusable for HistorySettingsModal {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl Render for HistorySettingsModal {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = pal(cx);
-        let content = modal_box(400., cx)
+        div()
+            .id("history-settings-modal")
+            .track_focus(&self.focus_handle)
+            .relative()
+            .size_full()
+            .flex()
+            .flex_col()
+            .justify_between()
             .p(px(20.))
-            .child(div().text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).mb(px(16.)).child(t(cx, "ui.history_settings_title")))
-            .child(self.check_row("hs-enabled", t(cx, "ui.history_settings_enabled"), self.config.enabled, |c| c.enabled = !c.enabled, cx))
+            .bg(p.bg)
+            .text_color(p.text)
+            .on_key_down(|event: &KeyDownEvent, window, _| {
+                if event.keystroke.key == "escape" {
+                    window.remove_window();
+                }
+            })
             .child(
                 div()
                     .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(12.))
-                    .mb(px(12.))
-                    .child(div().text_size(px(13.)).child(t(cx, "ui.history_settings_snapshot_interval")))
-                    .child(text_field(&self.interval, 13., cx).w(px(70.)).px(px(8.)).py(px(4.))),
+                    .flex_col()
+                    .child(div().text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).mb(px(16.)).child(t(cx, "ui.history_settings_title")))
+                    .child(self.check_row("hs-enabled", t(cx, "ui.history_settings_enabled"), self.config.enabled, |c| c.enabled = !c.enabled, cx))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(12.))
+                            .mb(px(12.))
+                            .child(div().text_size(px(13.)).child(t(cx, "ui.history_settings_snapshot_interval")))
+                            .child(text_field(&self.interval, 13., cx).w(px(70.)).px(px(8.)).py(px(4.))),
+                    )
+                    .child(self.check_row(
+                        "hs-network",
+                        t(cx, "ui.history_settings_network_paths"),
+                        self.config.include_network_paths,
+                        |c| c.include_network_paths = !c.include_network_paths,
+                        cx,
+                    ))
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .line_height(relative(1.4))
+                            .text_color(p.text2)
+                            .mt(px(-4.))
+                            .mb(px(8.))
+                            .ml(px(21.))
+                            .child(t(cx, "ui.history_settings_network_paths_note")),
+                    )
+                    .child(self.check_row(
+                        "hs-temp",
+                        t(cx, "ui.history_settings_temp_files"),
+                        self.config.include_temp_files,
+                        |c| c.include_temp_files = !c.include_temp_files,
+                        cx,
+                    )),
             )
-            .child(self.check_row(
-                "hs-network",
-                t(cx, "ui.history_settings_network_paths"),
-                self.config.include_network_paths,
-                |c| c.include_network_paths = !c.include_network_paths,
-                cx,
-            ))
-            .child(
-                div()
-                    .text_size(px(11.))
-                    .line_height(relative(1.4))
-                    .text_color(p.text2)
-                    .mt(px(-4.))
-                    .mb(px(4.))
-                    .ml(px(24.))
-                    .child(t(cx, "ui.history_settings_network_paths_note")),
-            )
-            .child(self.check_row(
-                "hs-temp",
-                t(cx, "ui.history_settings_temp_files"),
-                self.config.include_temp_files,
-                |c| c.include_temp_files = !c.include_temp_files,
-                cx,
-            ))
             .child(
                 div()
                     .flex()
                     .justify_end()
                     .gap(px(8.))
-                    .mt(px(16.))
-                    .child(modal_btn("hs-cancel", t(cx, "ui.history_settings_cancel"), false, cx).on_click(cx.listener(|this, _, _, cx| {
-                        this.visible = false;
-                        cx.notify();
-                    })))
-                    .child(modal_btn("hs-save", t(cx, "ui.history_settings_save"), true, cx).on_click(cx.listener(|this, _, _, cx| {
+                    .mt(px(12.))
+                    .child(modal_btn("hs-cancel", t(cx, "ui.history_settings_cancel"), false, cx).on_click(|_, window, _| {
+                        window.remove_window();
+                    }))
+                    .child(modal_btn("hs-save", t(cx, "ui.history_settings_save"), true, cx).on_click(cx.listener(|this, _, window, cx| {
                         let mut config = this.config.clone();
                         let value = this.interval.read(cx).value().trim().parse::<u32>().unwrap_or(20);
                         config.snapshot_interval = value.clamp(5, 100);
                         AppState::get_mut(cx).history.set_config(config);
-                        this.visible = false;
-                        cx.notify();
+                        window.remove_window();
                     }))),
-            );
-        overlay(cx).child(content).into_any_element()
+            )
+            .children(modal_backdrop(window, cx))
     }
+}
+
+/// 履歴設定を別ウィンドウのモーダルで開く
+pub fn open_history_settings(parent: AnyWindowHandle, cx: &mut App) {
+    let title = t(cx, "ui.history_settings_title");
+    crate::app::open_modal(parent, &title, size(px(420.), px(310.)), false, cx, HistorySettingsModal::new);
 }
 
 /// UNIX秒を旧版と同じ相対表記にする

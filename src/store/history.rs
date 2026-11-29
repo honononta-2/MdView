@@ -1,7 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Mutex;
 
 /// 30日（秒）
 const CLEANUP_MAX_AGE_SECS: u64 = 30 * 24 * 3600;
@@ -121,8 +120,6 @@ pub struct HistoryStore {
     trackers: HashMap<String, FileTracker>,
     index: HashMap<String, IndexEntry>,
 }
-
-pub type HistoryState = Mutex<HistoryStore>;
 
 impl HistoryStore {
     pub fn load() -> Self {
@@ -505,12 +502,6 @@ impl HistoryStore {
         if let Some(tracker) = self.trackers.get_mut(label) {
             tracker.last_recorded_content = content.to_string();
         }
-    }
-
-    /// 対象ファイルの未保存チェック（インデックスから取得）
-    pub fn check_unsaved(&self, file_path: &str) -> bool {
-        let hash = path_hash(file_path);
-        self.index.get(&hash).map_or(false, |e| e.has_unsaved)
     }
 
     /// 履歴ファイル一覧をインデックスから取得
