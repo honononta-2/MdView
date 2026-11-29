@@ -25,6 +25,7 @@ const RAW_ICONS: &[(&str, &str)] = &[
     ("win-maximize", r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10" viewBox="0 0 10 10"><rect x="0" y="0" width="10" height="10" stroke="currentColor" fill="none" stroke-width="1"/></svg>"#),
     ("win-restore", r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10" viewBox="0 0 16 16" fill="none"><g stroke="currentColor" stroke-width="1"><path d="M 2 4 L 2 13 L 11 13 L 11 4 Z"/><path d="M 4 2 L 13 2 L 13 12"/></g></svg>"#),
     ("win-close", r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10" viewBox="0 0 10 10"><line x1="0" y1="0" x2="10" y2="10" stroke="currentColor" stroke-width="1"/><line x1="10" y1="0" x2="0" y2="10" stroke="currentColor" stroke-width="1"/></svg>"#),
+    ("autoscroll", r#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24"><circle cx="12" cy="12" r="2.2" fill="currentColor"/><path d="M12 3.5L8.5 7.5h7L12 3.5z" fill="currentColor"/><path d="M12 20.5l-3.5-4h7l-3.5 4z" fill="currentColor"/></svg>"#),
 ];
 
 const APP_ICON_PNG: &[u8] = include_bytes!("../assets/128x128.png");

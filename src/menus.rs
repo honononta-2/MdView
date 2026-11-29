@@ -37,7 +37,9 @@ pub fn init(cx: &mut App) {
         kb("secondary-shift-z", DocRedo, Some("Document")),
     ]);
 
-    cx.on_action(|_: &NewWindow, cx| app::new_document(false, cx));
+    cx.on_action(|_: &NewWindow, cx| {
+        app::new_document(cx);
+    });
     cx.on_action(|_: &OpenFile, cx| app::prompt_open_file(false, cx));
     cx.on_action(|_: &ShowHome, cx| app::open_home(cx));
     cx.on_action(|_: &Quit, cx| {

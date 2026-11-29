@@ -57,7 +57,9 @@ impl HomeView {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let search = cx.new(|cx| InputState::new(window, cx).placeholder(t(cx, "ui.tm_search_placeholder")));
         let memo_input = cx.new(|cx| InputState::new(window, cx).placeholder(t(cx, "ui.tm_memo_placeholder")));
+        let library = AppState::get(cx).library.clone();
         let subscriptions = vec![
+            cx.observe(&library, |this, _, cx| this.reload(cx)),
             cx.subscribe(&search, |_, _, _: &InputEvent, cx| cx.notify()),
             cx.subscribe_in(&memo_input, window, |this, _, event: &InputEvent, window, cx| match event {
                 InputEvent::PressEnter { .. } | InputEvent::Blur => this.commit_memo(window, cx),
@@ -95,22 +97,31 @@ impl HomeView {
 
     /// 保存データを読み直す
     pub fn reload(&mut self, cx: &mut Context<Self>) {
-        let state = AppState::get_mut(cx);
-        state.tags.reload();
-        self.recent = state.recent.get_all();
-        self.tag_entries = state.tags.get_all_entries();
-        let mut counts = state.tags.get_counts();
+        let library = AppState::get(cx).library.clone();
+        library.update(cx, |l, _| l.reload_tags());
+        let (recent, tag_entries, mut counts, exists, history_files) = {
+            let lib = library.read(cx);
+            (
+                lib.recent().get_all(),
+                lib.tags().get_all_entries(),
+                lib.tags().get_counts(),
+                lib.tags().validate_paths().into_iter().collect(),
+                lib.history().get_files(),
+            )
+        };
         counts.sort_by(|a, b| b.1.cmp(&a.1));
+        self.recent = recent;
+        self.tag_entries = tag_entries;
         self.tag_counts = counts;
-        self.exists = state.tags.validate_paths().into_iter().collect();
-        self.history_files = state.history.get_files();
+        self.exists = exists;
+        self.history_files = history_files;
         cx.notify();
     }
 
-    /// ファイルを開き、開けたらホームを閉じる
-    fn open_path(&self, path: &str, cx: &mut Context<Self>) {
+    /// ファイルを開き、開けたらこのホームウィンドウを閉じる
+    fn open_path(path: &str, window: &mut Window, cx: &mut App) {
         match app::open_document(None, Some(path.to_string()), None, None, cx) {
-            Ok(_) => app::close_home(cx),
+            Ok(_) => window.remove_window(),
             Err(e) => eprintln!("mdview: {}", e),
         }
     }
@@ -119,9 +130,10 @@ impl HomeView {
         let Some(path) = self.editing_memo.take() else { return };
         let memo: String = self.memo_input.read(cx).value().trim().chars().take(100).collect();
         let memo = if memo.is_empty() { None } else { Some(memo) };
-        AppState::get_mut(cx).tags.set_memo(&path, memo);
+        let library = AppState::get(cx).library.clone();
+        library.update(cx, |l, cx| l.set_memo(&path, memo, cx));
         self.memo_input.update(cx, |i, cx| i.set_value("", window, cx));
-        self.reload(cx);
+        cx.notify();
     }
 
     fn cancel_memo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -336,8 +348,11 @@ impl HomeView {
                     .gap(px(12.))
                     .mb(px(32.))
                     .child(
-                        card("card-new", "plus", t(cx, "ui.home_new_file"), t(cx, "ui.home_new_file_desc"))
-                            .on_click(|_, _, cx| app::new_document(true, cx)),
+                        card("card-new", "plus", t(cx, "ui.home_new_file"), t(cx, "ui.home_new_file_desc")).on_click(|_, window, cx| {
+                            if app::new_document(cx) {
+                                window.remove_window();
+                            }
+                        }),
                     )
                     .child(
                         card("card-open", "folder", t(cx, "ui.home_open_file"), t(cx, "ui.home_open_file_desc"))
@@ -428,14 +443,13 @@ impl HomeView {
                                 .group_hover("recent-item", |s| s.opacity(1.))
                                 .hover(|s| s.text_color(p.danger).bg(gray(0.15)))
                                 .child("×")
-                                .on_click(cx.listener(move |this, _, _, cx| {
+                                .on_click(cx.listener(move |_, _, _, cx| {
                                     cx.stop_propagation();
-                                    AppState::get_mut(cx).recent.remove(&path_rm);
-                                    this.recent.retain(|e| e.path != path_rm);
-                                    cx.notify();
+                                    let library = AppState::get(cx).library.clone();
+                                    library.update(cx, |l, cx| l.remove_recent(&path_rm, cx));
                                 })),
                         )
-                        .on_click(cx.listener(move |this, _, _, cx| this.open_path(&path, cx)))
+                        .on_click(move |_, window, cx| Self::open_path(&path, window, cx))
                 }))
             });
 
@@ -674,14 +688,14 @@ impl HomeView {
                         .justify_end()
                         .gap(px(4.))
                         .child(Self::icon_button(("tm-open", i), "open", false, !exists, &p).when(exists, |d| {
-                            d.on_click(cx.listener(move |this, _, _, cx| this.open_path(&path_open, cx)))
+                            d.on_click(move |_, window, cx| Self::open_path(&path_open, window, cx))
                         }))
                         .child(Self::icon_button(("tm-folder", i), "folder", false, !exists, &p).when(exists, |d| {
                             d.on_click(move |_, _, cx| cx.reveal_path(std::path::Path::new(&path_reveal)))
                         }))
-                        .child(Self::icon_button(("tm-delete", i), "trash", true, false, &p).on_click(cx.listener(move |this, _, _, cx| {
-                            AppState::get_mut(cx).tags.delete_entry(&path_del);
-                            this.reload(cx);
+                        .child(Self::icon_button(("tm-delete", i), "trash", true, false, &p).on_click(cx.listener(move |_, _, _, cx| {
+                            let library = AppState::get(cx).library.clone();
+                            library.update(cx, |l, cx| l.delete_tag_entry(&path_del, cx));
                         }))),
                 ),
             )
@@ -779,11 +793,12 @@ impl HomeView {
                     .when(!none, |d| {
                         d.on_click(cx.listener(|this, _, _, cx| {
                             let selected = std::mem::take(&mut this.history_selected);
-                            let state = AppState::get_mut(cx);
-                            for hash in &selected {
-                                state.history.delete_file(hash).ok();
-                            }
-                            this.history_files.retain(|f| !selected.contains(&f.file_hash));
+                            let library = AppState::get(cx).library.clone();
+                            library.update(cx, |l, cx| {
+                                for hash in &selected {
+                                    l.delete_history_file(hash, cx).ok();
+                                }
+                            });
                             this.history_select = false;
                             cx.notify();
                         }))
@@ -852,11 +867,12 @@ impl HomeView {
                         )
                         .when(f.has_unsaved, |d| d.child(div().flex_shrink_0().text_size(px(10.)).text_color(p.link).child("●")))
                         .when(!selecting, |d| {
-                            d.child(Self::icon_button(("hist-del", i), "trash", true, false, &p).on_click(cx.listener(move |this, _, _, cx| {
+                            d.child(Self::icon_button(("hist-del", i), "trash", true, false, &p).on_click(cx.listener(move |_, _, _, cx| {
                                 cx.stop_propagation();
-                                AppState::get_mut(cx).history.delete_file(&hash_del).ok();
-                                this.history_files.retain(|f| f.file_hash != hash_del);
-                                cx.notify();
+                                let library = AppState::get(cx).library.clone();
+                                library.update(cx, |l, cx| {
+                                    l.delete_history_file(&hash_del, cx).ok();
+                                });
                             })))
                         })
                         .on_click(cx.listener(move |this, _, window, cx| {

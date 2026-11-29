@@ -199,6 +199,212 @@ pub fn force_foreground(window: &Window) {
 #[cfg(not(target_os = "windows"))]
 pub fn force_foreground(_window: &Window) {}
 
+/// オートスクロール時のパンカーソル向き
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum AutoScrollCursor {
+    Neutral,
+    Up,
+    Down,
+}
+
+#[cfg(target_os = "windows")]
+mod win_auto_scroll {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+
+    use super::AutoScrollCursor;
+
+    type WndProc = unsafe extern "system" fn(isize, u32, usize, isize) -> isize;
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn LoadImageW(hinst: isize, name: *const u16, img_type: u32, cx: i32, cy: i32, fu_load: u32) -> isize;
+        fn GetCursor() -> isize;
+        fn SetCursor(hcursor: isize) -> isize;
+        fn GetWindowLongPtrW(hwnd: isize, index: i32) -> isize;
+        fn SetWindowLongPtrW(hwnd: isize, index: i32, new_long: isize) -> isize;
+        fn CallWindowProcW(prev: WndProc, hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> isize;
+        fn SendMessageW(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> isize;
+        fn IsWindow(hwnd: isize) -> i32;
+    }
+
+    const GWLP_WNDPROC: i32 = -4;
+    const IMAGE_CURSOR: u32 = 2;
+    const LR_DEFAULTSIZE: u32 = 0x0040;
+    const LR_SHARED: u32 = 0x8000;
+    const IDC_HAND_ID: usize = 32649;
+    const IDC_PAN_NS_ID: usize = 32652;
+    const IDC_PAN_NORTH_ID: usize = 32655;
+    const IDC_PAN_SOUTH_ID: usize = 32656;
+    const WM_SETCURSOR: u32 = 0x0020;
+    const WM_NCDESTROY: u32 = 0x0082;
+    const HTCLIENT: u32 = 1;
+
+    struct HookState {
+        orig_proc: WndProc,
+        override_cursor: Option<isize>,
+    }
+
+    static HOOKS: OnceLock<Mutex<HashMap<isize, HookState>>> = OnceLock::new();
+
+    fn hooks() -> &'static Mutex<HashMap<isize, HookState>> {
+        HOOKS.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    fn load_shared_cursor(id: usize) -> isize {
+        unsafe { LoadImageW(0, id as *const u16, IMAGE_CURSOR, 0, 0, LR_DEFAULTSIZE | LR_SHARED) }
+    }
+
+    pub fn is_pointing_hand() -> bool {
+        static HAND: OnceLock<isize> = OnceLock::new();
+        let hand = *HAND.get_or_init(|| load_shared_cursor(IDC_HAND_ID));
+        hand != 0 && unsafe { GetCursor() } == hand
+    }
+
+    fn pan_hcursor(kind: AutoScrollCursor) -> isize {
+        static NEUTRAL: OnceLock<isize> = OnceLock::new();
+        static UP: OnceLock<isize> = OnceLock::new();
+        static DOWN: OnceLock<isize> = OnceLock::new();
+        match kind {
+            AutoScrollCursor::Neutral => *NEUTRAL.get_or_init(|| load_shared_cursor(IDC_PAN_NS_ID)),
+            AutoScrollCursor::Up => *UP.get_or_init(|| load_shared_cursor(IDC_PAN_NORTH_ID)),
+            AutoScrollCursor::Down => *DOWN.get_or_init(|| load_shared_cursor(IDC_PAN_SOUTH_ID)),
+        }
+    }
+
+    unsafe extern "system" fn subclass_proc(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> isize {
+        if msg == WM_NCDESTROY {
+            let orig = hooks().lock().unwrap().remove(&hwnd).map(|s| s.orig_proc);
+            if let Some(orig) = orig {
+                SetWindowLongPtrW(hwnd, GWLP_WNDPROC, orig as usize as isize);
+                return CallWindowProcW(orig, hwnd, msg, wparam, lparam);
+            }
+            return 0;
+        }
+
+        let snapshot = hooks().lock().unwrap().get(&hwnd).map(|s| (s.orig_proc, s.override_cursor));
+        let Some((orig, override_cursor)) = snapshot else {
+            return 0;
+        };
+
+        if msg == WM_SETCURSOR && (lparam as u32 & 0xffff) == HTCLIENT {
+            if let Some(cur) = override_cursor {
+                SetCursor(cur);
+                return 1;
+            }
+        }
+
+        let ret = CallWindowProcW(orig, hwnd, msg, wparam, lparam);
+        if msg != WM_SETCURSOR {
+            if let Some(cur) = override_cursor {
+                SetCursor(cur);
+            }
+        }
+        ret
+    }
+
+    pub fn set_cursor(hwnd: isize, cursor: Option<AutoScrollCursor>) {
+        if hwnd == 0 {
+            return;
+        }
+        if unsafe { IsWindow(hwnd) } == 0 {
+            hooks().lock().unwrap().remove(&hwnd);
+            return;
+        }
+        let target = cursor.map(pan_hcursor).filter(|&c| c != 0);
+        let need_install = {
+            let mut map = hooks().lock().unwrap();
+            if let Some(entry) = map.get_mut(&hwnd) {
+                entry.override_cursor = target;
+                false
+            } else if target.is_some() {
+                true
+            } else {
+                return;
+            }
+        };
+
+        if need_install {
+            let sub_ptr = subclass_proc as WndProc as usize as isize;
+            let prev = unsafe { GetWindowLongPtrW(hwnd, GWLP_WNDPROC) };
+            if prev != 0 && prev != sub_ptr {
+                let orig: WndProc = unsafe { std::mem::transmute(prev) };
+                hooks().lock().unwrap().insert(
+                    hwnd,
+                    HookState {
+                        orig_proc: orig,
+                        override_cursor: target,
+                    },
+                );
+                unsafe {
+                    SetWindowLongPtrW(hwnd, GWLP_WNDPROC, sub_ptr);
+                }
+            }
+        }
+
+        if let Some(cur) = target {
+            unsafe {
+                SetCursor(cur);
+            }
+        } else {
+            unsafe {
+                SendMessageW(hwnd, WM_SETCURSOR, hwnd as usize, HTCLIENT as isize);
+            }
+        }
+    }
+}
+
+/// ウィンドウのWin32 HWNDを取得する
+#[cfg(target_os = "windows")]
+pub fn window_hwnd(window: &Window) -> Option<isize> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    let Ok(handle) = HasWindowHandle::window_handle(window) else {
+        return None;
+    };
+    if let RawWindowHandle::Win32(win32) = handle.as_raw() {
+        Some(win32.hwnd.get())
+    } else {
+        None
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn window_hwnd(_window: &Window) -> Option<isize> {
+    None
+}
+
+/// 現在のOSカーソルがリンク・ボタン用の指カーソルかを判定する
+#[cfg(target_os = "windows")]
+pub fn is_pointing_hand_cursor() -> bool {
+    win_auto_scroll::is_pointing_hand()
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn is_pointing_hand_cursor() -> bool {
+    false
+}
+
+/// Windows標準のオートスクロール用パンカーソルを設定・解除する
+#[cfg(target_os = "windows")]
+pub fn set_auto_scroll_cursor(window: &Window, cursor: Option<AutoScrollCursor>) {
+    if let Some(hwnd) = window_hwnd(window) {
+        win_auto_scroll::set_cursor(hwnd, cursor);
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn set_auto_scroll_cursor(_window: &Window, _cursor: Option<AutoScrollCursor>) {}
+
+/// HWND指定でオートスクロール用パンカーソルの上書きを解除する
+#[cfg(target_os = "windows")]
+pub fn clear_auto_scroll_cursor_by_hwnd(hwnd: isize) {
+    win_auto_scroll::set_cursor(hwnd, None);
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn clear_auto_scroll_cursor_by_hwnd(_hwnd: isize) {}
+
 /// 拡張子で絞り込んだファイル選択ダイアログを開く
 ///
 /// OSのモーダルを同期的に動かすため、アプリの状態を借用していない場所から呼ぶこと

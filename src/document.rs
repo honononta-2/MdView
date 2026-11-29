@@ -38,6 +38,8 @@ struct MiddleAutoScroll {
     origin: Point<Pixels>,
     current: Point<Pixels>,
     dragged: bool,
+    cursor: crate::platform::AutoScrollCursor,
+    hwnd: Option<isize>,
 }
 
 pub struct DocumentView {
@@ -234,7 +236,7 @@ impl DocumentView {
 
         let tags = saved_path
             .as_ref()
-            .map(|p| AppState::get(cx).tags.get_tags(p))
+            .map(|p| AppState::get(cx).library.read(cx).tags().get_tags(p))
             .unwrap_or_default();
 
         // 前回保存されなかった変更があれば復元を別ウィンドウのモーダルで確認する
@@ -417,9 +419,9 @@ impl DocumentView {
             }
         };
         let content = self.content.clone();
-        AppState::get_mut(cx)
-            .history
-            .record_change(&self.label, &content, path.as_deref(), saved);
+        let label = self.label.clone();
+        let library = AppState::get(cx).library.clone();
+        library.update(cx, |l, _| l.record_change(&label, &content, path.as_deref(), saved));
     }
 
     /// Splitのプレビューは300ms待ってから更新する
@@ -612,6 +614,24 @@ impl DocumentView {
         self.editor.update(cx, |e, cx| e.set_scroll_y_f64(target_e, cx));
     }
 
+    fn can_auto_scroll(&self, target: AutoScrollTarget, cx: &App) -> bool {
+        match target {
+            AutoScrollTarget::View => f32::from(self.view_scroll.max_offset().y) > 0.5,
+            AutoScrollTarget::SplitPreview => f32::from(self.split_scroll.max_offset().y) > 0.5,
+            AutoScrollTarget::Editor => self.editor_max_scroll(cx) > 0.5,
+        }
+    }
+
+    fn auto_scroll_cursor_for_dy(dy: f32) -> crate::platform::AutoScrollCursor {
+        if dy < -8.0 {
+            crate::platform::AutoScrollCursor::Up
+        } else if dy > 8.0 {
+            crate::platform::AutoScrollCursor::Down
+        } else {
+            crate::platform::AutoScrollCursor::Neutral
+        }
+    }
+
     fn start_auto_scroll(
         &mut self,
         target: AutoScrollTarget,
@@ -619,21 +639,34 @@ impl DocumentView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.auto_scroll.is_some() {
-            self.stop_auto_scroll(cx);
+        if !cfg!(target_os = "windows") {
             return;
         }
+        if self.auto_scroll.is_some() {
+            cx.stop_propagation();
+            self.stop_auto_scroll(window, cx);
+            return;
+        }
+        if crate::platform::is_pointing_hand_cursor() || !self.can_auto_scroll(target, cx) {
+            return;
+        }
+        cx.stop_propagation();
+        let cursor = crate::platform::AutoScrollCursor::Neutral;
+        let hwnd = crate::platform::window_hwnd(window);
+        crate::platform::set_auto_scroll_cursor(window, Some(cursor));
         self.auto_scroll = Some(MiddleAutoScroll {
             target,
             origin: position,
             current: position,
             dragged: false,
+            cursor,
+            hwnd,
         });
         self.auto_scroll_task = Some(cx.spawn_in(window, async move |this, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_millis(16)).await;
                 let keep_going = this
-                    .update_in(cx, |this, _, cx| this.tick_auto_scroll(cx))
+                    .update_in(cx, |this, window, cx| this.tick_auto_scroll(window, cx))
                     .unwrap_or(false);
                 if !keep_going {
                     break;
@@ -643,32 +676,82 @@ impl DocumentView {
         cx.notify();
     }
 
-    fn update_auto_scroll_cursor(&mut self, position: Point<Pixels>, pressed: Option<MouseButton>, cx: &mut Context<Self>) {
+    fn update_auto_scroll_cursor(
+        &mut self,
+        position: Point<Pixels>,
+        pressed: Option<MouseButton>,
+        window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) {
         let Some(state) = self.auto_scroll.as_mut() else {
             return;
         };
         state.current = position;
+        let dy = f32::from(position.y - state.origin.y);
+        let next_cursor = Self::auto_scroll_cursor_for_dy(dy);
+        if state.cursor != next_cursor {
+            state.cursor = next_cursor;
+            crate::platform::set_auto_scroll_cursor(window, Some(next_cursor));
+        }
         if pressed == Some(MouseButton::Middle) {
             let dx = f32::from(position.x - state.origin.x);
-            let dy = f32::from(position.y - state.origin.y);
             if dx * dx + dy * dy > 36.0 {
                 state.dragged = true;
             }
         }
-        cx.notify();
     }
 
-    fn stop_auto_scroll(&mut self, cx: &mut Context<Self>) {
-        if self.auto_scroll.take().is_some() {
+    fn stop_auto_scroll(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(state) = self.auto_scroll.take() {
             self.auto_scroll_task = None;
+            crate::platform::set_auto_scroll_cursor(window, None);
+            if let Some(hwnd) = state.hwnd {
+                crate::platform::clear_auto_scroll_cursor_by_hwnd(hwnd);
+            }
             cx.notify();
         }
     }
 
-    fn tick_auto_scroll(&mut self, cx: &mut Context<Self>) -> bool {
+    fn handle_auto_scroll_wheel(&mut self, event: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(state) = self.auto_scroll else {
+            return;
+        };
+        let base = 16. * AppState::get(cx).settings.font_size as f32 / 100.;
+        let delta_y = event.delta.pixel_delta(px(base * 1.6)).y;
+        self.stop_auto_scroll(window, cx);
+        if f32::from(delta_y).abs() <= 0.01 {
+            return;
+        }
+        match state.target {
+            AutoScrollTarget::View => {
+                let max = self.view_scroll.max_offset().y;
+                let mut offset = self.view_scroll.offset();
+                offset.y = (offset.y + delta_y).clamp(-max, px(0.));
+                self.view_scroll.set_offset(offset);
+            }
+            AutoScrollTarget::SplitPreview => {
+                let max = self.split_scroll.max_offset().y;
+                let mut offset = self.split_scroll.offset();
+                offset.y = (offset.y + delta_y).clamp(-max, px(0.));
+                self.split_scroll.set_offset(offset);
+                self.sync_from_split_preview(cx);
+            }
+            AutoScrollTarget::Editor => {
+                self.editor.update(cx, |e, cx| {
+                    e.scroll_by_y_f64(f32::from(delta_y) as f64, cx);
+                });
+            }
+        }
+    }
+
+    fn tick_auto_scroll(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let Some(state) = self.auto_scroll else {
             return false;
         };
+        if !window.is_window_active() {
+            self.stop_auto_scroll(window, cx);
+            return false;
+        }
         let dy = f32::from(state.current.y - state.origin.y);
         const DEAD_ZONE: f32 = 8.0;
         if dy.abs() <= DEAD_ZONE {
@@ -711,7 +794,7 @@ impl DocumentView {
         if self.mode == mode {
             return;
         }
-        self.stop_auto_scroll(cx);
+        self.stop_auto_scroll(window, cx);
         let ratio = self.current_scroll_ratio(cx);
         self.mode = mode;
         self.synced_ratio = ratio;
@@ -798,12 +881,13 @@ impl DocumentView {
             .unwrap_or_else(|| "Untitled".to_string());
         let content = self.content.clone();
         let label = self.label.clone();
-        let state = AppState::get_mut(cx);
-        state.recent.add(path, &title);
-        state.history.record_change(&label, &content, Some(path), true);
-        self.tags = AppState::get(cx).tags.get_tags(path);
+        let library = AppState::get(cx).library.clone();
+        library.update(cx, |l, cx| {
+            l.add_recent(path, &title, cx);
+            l.record_change(&label, &content, Some(path), true);
+        });
+        self.tags = library.read(cx).tags().get_tags(path);
         let _ = window;
-        app::refresh_home(cx);
         cx.notify();
     }
 
@@ -1122,7 +1206,7 @@ impl DocumentView {
         }
         let Some(path) = self.require_saved("ui.tag_save_first_edit", window, cx) else { return };
         self.tag_sidebar = true;
-        self.tags = AppState::get(cx).tags.get_tags(&path);
+        self.tags = AppState::get(cx).library.read(cx).tags().get_tags(&path);
         cx.notify();
     }
 
@@ -1132,11 +1216,10 @@ impl DocumentView {
         if tag.is_empty() {
             return false;
         }
-        let state = AppState::get_mut(cx);
-        state.tags.add_tag(&path, tag);
-        self.tags = state.tags.get_tags(&path);
+        let library = AppState::get(cx).library.clone();
+        library.update(cx, |l, cx| l.add_tag(&path, tag, cx));
+        self.tags = library.read(cx).tags().get_tags(&path);
         self.all_tags.clear();
-        app::refresh_home(cx);
         cx.notify();
         true
     }
@@ -1152,11 +1235,10 @@ impl DocumentView {
 
     fn remove_tag(&mut self, tag: &str, cx: &mut Context<Self>) {
         let Some(path) = self.saved_path(cx) else { return };
-        let state = AppState::get_mut(cx);
-        state.tags.remove_tag(&path, tag);
-        self.tags = state.tags.get_tags(&path);
+        let library = AppState::get(cx).library.clone();
+        library.update(cx, |l, cx| l.remove_tag(&path, tag, cx));
+        self.tags = library.read(cx).tags().get_tags(&path);
         self.all_tags.clear();
-        app::refresh_home(cx);
         cx.notify();
     }
 
@@ -1170,7 +1252,7 @@ impl DocumentView {
             return;
         }
         if self.all_tags.is_empty() {
-            self.all_tags = AppState::get(cx).tags.get_all_unique_tags();
+            self.all_tags = AppState::get(cx).library.read(cx).tags().get_all_unique_tags();
         }
         self.suggestions = self
             .all_tags
@@ -1593,14 +1675,6 @@ impl DocumentView {
     fn render_auto_scroll_overlay(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
         let state = self.auto_scroll?;
         let p = pal(cx);
-        let dy = f32::from(state.current.y - state.origin.y);
-        let glyph = if dy < -8.0 {
-            "▲"
-        } else if dy > 8.0 {
-            "▼"
-        } else {
-            "●"
-        };
         Some(
             div()
                 .id("auto-scroll-capture")
@@ -1609,32 +1683,31 @@ impl DocumentView {
                 .left_0()
                 .size_full()
                 .occlude()
-                .cursor(CursorStyle::ResizeUpDown)
-                .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
-                    this.update_auto_scroll_cursor(event.position, event.pressed_button, cx);
+                .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
+                    this.update_auto_scroll_cursor(event.position, event.pressed_button, window, cx);
                 }))
                 .on_mouse_up(
                     MouseButton::Middle,
-                    cx.listener(|this, _, _, cx| {
+                    cx.listener(|this, _, window, cx| {
                         if this.auto_scroll.as_ref().is_some_and(|s| s.dragged) {
-                            this.stop_auto_scroll(cx);
+                            this.stop_auto_scroll(window, cx);
                         }
                     }),
                 )
-                .on_any_mouse_down(cx.listener(|this, _, _, cx| {
+                .on_any_mouse_down(cx.listener(|this, _, window, cx| {
                     cx.stop_propagation();
-                    this.stop_auto_scroll(cx);
+                    this.stop_auto_scroll(window, cx);
                 }))
-                .on_scroll(cx.listener(|this, _, _, cx| {
+                .on_scroll(cx.listener(|this, event: &ScrollEvent, window, cx| {
                     cx.stop_propagation();
-                    this.stop_auto_scroll(cx);
+                    this.handle_auto_scroll_wheel(event, window, cx);
                 }))
                 .child(
                     div()
                         .absolute()
-                        .left(state.origin.x - px(13.))
-                        .top(state.origin.y - px(13.))
-                        .size(px(26.))
+                        .left(state.origin.x - px(14.))
+                        .top(state.origin.y - px(14.))
+                        .size(px(28.))
                         .rounded_full()
                         .bg(p.bg)
                         .border_1()
@@ -1643,11 +1716,17 @@ impl DocumentView {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .text_size(px(10.))
-                        .text_color(p.text2)
-                        .child(glyph),
+                        .child(crate::icons::icon("autoscroll", 18., p.text)),
                 ),
         )
+    }
+}
+
+impl Drop for DocumentView {
+    fn drop(&mut self) {
+        if let Some(hwnd) = self.auto_scroll.and_then(|s| s.hwnd) {
+            crate::platform::clear_auto_scroll_cursor_by_hwnd(hwnd);
+        }
     }
 }
 
@@ -1924,7 +2003,10 @@ impl Render for UnsavedDiffModal {
                         ui::modal_btn("unsaved-discard", t(cx, "ui.history_unsaved_discard"), false, cx).on_click(cx.listener(
                             |this, _, window, cx| {
                                 let hash = this.hash.clone();
-                                AppState::get_mut(cx).history.delete_unsaved_entries(&hash).ok();
+                                let library = AppState::get(cx).library.clone();
+                                library.update(cx, |l, _| {
+                                    l.delete_unsaved_entries(&hash).ok();
+                                });
                                 window.remove_window();
                             },
                         )),
@@ -1999,13 +2081,14 @@ impl Render for DocumentView {
                 .id("view-pane")
                 .relative()
                 .size_full()
-                .on_mouse_down(
-                    MouseButton::Middle,
-                    cx.listener(|this, event: &MouseDownEvent, window, cx| {
-                        cx.stop_propagation();
-                        this.start_auto_scroll(AutoScrollTarget::View, event.position, window, cx);
-                    }),
-                )
+                .when(cfg!(target_os = "windows"), |d| {
+                    d.on_mouse_down(
+                        MouseButton::Middle,
+                        cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                            this.start_auto_scroll(AutoScrollTarget::View, event.position, window, cx);
+                        }),
+                    )
+                })
                 .child(
                     div()
                         .id("scroll-area")
@@ -2026,13 +2109,14 @@ impl Render for DocumentView {
             Mode::Edit => div()
                 .id("edit-pane")
                 .size_full()
-                .on_mouse_down(
-                    MouseButton::Middle,
-                    cx.listener(|this, event: &MouseDownEvent, window, cx| {
-                        cx.stop_propagation();
-                        this.start_auto_scroll(AutoScrollTarget::Editor, event.position, window, cx);
-                    }),
-                )
+                .when(cfg!(target_os = "windows"), |d| {
+                    d.on_mouse_down(
+                        MouseButton::Middle,
+                        cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                            this.start_auto_scroll(AutoScrollTarget::Editor, event.position, window, cx);
+                        }),
+                    )
+                })
                 .child(
                     div()
                         .w_full()
@@ -2055,13 +2139,14 @@ impl Render for DocumentView {
                         .h_full()
                         .border_r_1()
                         .border_color(p.border)
-                        .on_mouse_down(
-                            MouseButton::Middle,
-                            cx.listener(|this, event: &MouseDownEvent, window, cx| {
-                                cx.stop_propagation();
-                                this.start_auto_scroll(AutoScrollTarget::Editor, event.position, window, cx);
-                            }),
-                        )
+                        .when(cfg!(target_os = "windows"), |d| {
+                            d.on_mouse_down(
+                                MouseButton::Middle,
+                                cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                                    this.start_auto_scroll(AutoScrollTarget::Editor, event.position, window, cx);
+                                }),
+                            )
+                        })
                         .child(self.render_editor()),
                 )
                 .child(
@@ -2071,13 +2156,14 @@ impl Render for DocumentView {
                         .flex_1()
                         .min_w_0()
                         .h_full()
-                        .on_mouse_down(
-                            MouseButton::Middle,
-                            cx.listener(|this, event: &MouseDownEvent, window, cx| {
-                                cx.stop_propagation();
-                                this.start_auto_scroll(AutoScrollTarget::SplitPreview, event.position, window, cx);
-                            }),
-                        )
+                        .when(cfg!(target_os = "windows"), |d| {
+                            d.on_mouse_down(
+                                MouseButton::Middle,
+                                cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                                    this.start_auto_scroll(AutoScrollTarget::SplitPreview, event.position, window, cx);
+                                }),
+                            )
+                        })
                         .child(
                             div()
                                 .id("split-preview")
@@ -2152,7 +2238,7 @@ impl Render for DocumentView {
                 .on_action(cx.listener(|this, _: &CloseFind, window, cx| {
                     this.title_bar.update(cx, |bar, cx| bar.close_all(cx));
                     if this.auto_scroll.is_some() {
-                        this.stop_auto_scroll(cx);
+                        this.stop_auto_scroll(window, cx);
                     } else if !this.suggestions.is_empty() {
                         this.hide_suggestions(cx);
                     } else if this.find_open {
@@ -2168,9 +2254,9 @@ impl Render for DocumentView {
                 .on_action(cx.listener(|this, _: &ModeSplit, window, cx| this.set_mode(Mode::Split, window, cx)))
                 .on_action(cx.listener(|this, _: &DocUndo, window, cx| this.undo(window, cx)))
                 .on_action(cx.listener(|this, _: &DocRedo, window, cx| this.redo(window, cx)))
-                .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                     if event.keystroke.key == "escape" && this.auto_scroll.is_some() {
-                        this.stop_auto_scroll(cx);
+                        this.stop_auto_scroll(window, cx);
                         return;
                     }
                     // タグ入力中の上下キーで候補を選ぶ

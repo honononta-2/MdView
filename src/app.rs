@@ -10,10 +10,8 @@ use crate::home::HomeView;
 use crate::ipc;
 use crate::settings::Settings;
 use crate::state::{Bridge, UiEvent, WindowState};
-use crate::store::history::HistoryStore;
 use crate::store::i18n::I18n;
-use crate::store::recent::RecentStore;
-use crate::store::tags::TagStore;
+use crate::store::library::Library;
 use crate::watcher::FileWatcher;
 use crate::LaunchRequest;
 
@@ -34,9 +32,7 @@ pub struct ModalLink {
 /// アプリ全体の状態
 pub struct AppState {
     pub bridge: Bridge,
-    pub tags: TagStore,
-    pub recent: RecentStore,
-    pub history: HistoryStore,
+    pub library: Entity<Library>,
     pub i18n: I18n,
     pub settings: Settings,
     pub home: Option<(WindowHandle<Root>, Entity<HomeView>)>,
@@ -99,11 +95,10 @@ pub fn run(launch: LaunchRequest) {
         let bridge = Bridge::new(tx);
         ipc::start_primary_listener(bridge.clone());
 
+        let library = cx.new(|_| Library::load());
         cx.set_global(AppState {
             bridge,
-            tags: TagStore::load(),
-            recent: RecentStore::load(),
-            history: HistoryStore::load(),
+            library: library.clone(),
             i18n: I18n::new(),
             settings: Settings::load(),
             home: None,
@@ -114,7 +109,7 @@ pub fn run(launch: LaunchRequest) {
         });
 
         // 古い履歴の掃除
-        AppState::get_mut(cx).history.cleanup_old_entries();
+        library.update(cx, |l, _| l.cleanup_old_entries());
 
         apply_theme(None, cx);
         crate::menus::init(cx);
@@ -309,11 +304,13 @@ pub fn open_document(
 
     // 履歴追跡と最近使ったファイルはウィンドウより先に用意する
     {
-        let state = AppState::get_mut(cx);
-        state.history.start_tracking(&label, &content, abs_file.as_deref());
-        if let Some(ref fp) = abs_file {
-            state.recent.add(fp, &doc_title);
-        }
+        let library = AppState::get(cx).library.clone();
+        library.update(cx, |l, cx| {
+            l.start_tracking(&label, &content, abs_file.as_deref());
+            if let Some(ref fp) = abs_file {
+                l.add_recent(fp, &doc_title, cx);
+            }
+        });
     }
 
     let options = window_options(&format!("{} — MdView", doc_title), cx);
@@ -351,7 +348,6 @@ pub fn open_document(
         view,
     });
 
-    refresh_home(cx);
     Ok(instance_id)
 }
 
@@ -381,13 +377,6 @@ pub fn open_home(cx: &mut App) {
 pub fn close_home(cx: &mut App) {
     if let Some((window, _)) = AppState::get_mut(cx).home.take() {
         window.update(cx, |_, window, _| window.remove_window()).ok();
-    }
-}
-
-/// ホームの一覧を最新にする
-pub fn refresh_home(cx: &mut App) {
-    if let Some((_, view)) = AppState::get(cx).home.clone() {
-        view.update(cx, |view, cx| view.reload(cx));
     }
 }
 
@@ -558,21 +547,24 @@ fn on_window_closed(cx: &mut App, window_id: WindowId) {
         return;
     }
 
-    let state = AppState::get_mut(cx);
-    state.always_on_top.remove(&window_id);
-    if state.home.as_ref().map(|(w, _)| w.window_id()) == Some(window_id) {
-        state.home = None;
-        return;
-    }
-    let Some(pos) = state.docs.iter().position(|d| d.window.window_id() == window_id) else {
-        return;
+    let (entry, library) = {
+        let state = AppState::get_mut(cx);
+        state.always_on_top.remove(&window_id);
+        if state.home.as_ref().map(|(w, _)| w.window_id()) == Some(window_id) {
+            state.home = None;
+            return;
+        }
+        let Some(pos) = state.docs.iter().position(|d| d.window.window_id() == window_id) else {
+            return;
+        };
+        let entry = state.docs.remove(pos);
+        state.bridge.states.lock().unwrap().remove(&entry.label);
+        let path = ipc::instance_file(&entry.instance_id);
+        std::fs::remove_file(&path).ok();
+        state.watchers.remove(&entry.label);
+        (entry, state.library.clone())
     };
-    let entry = state.docs.remove(pos);
-    state.bridge.states.lock().unwrap().remove(&entry.label);
-    let path = ipc::instance_file(&entry.instance_id);
-    std::fs::remove_file(&path).ok();
-    state.watchers.remove(&entry.label);
-    state.history.stop_tracking(&entry.label);
+    library.update(cx, |l, _| l.stop_tracking(&entry.label));
 }
 
 /// 終了時にソケット類を片付ける
@@ -620,13 +612,12 @@ pub fn prompt_open_file(from_home: bool, cx: &mut App) {
 }
 
 /// 空のドキュメントを開く
-pub fn new_document(from_home: bool, cx: &mut App) {
+pub fn new_document(cx: &mut App) -> bool {
     match open_document(None, None, Some(String::new()), None, cx) {
-        Ok(_) => {
-            if from_home {
-                close_home(cx);
-            }
+        Ok(_) => true,
+        Err(e) => {
+            eprintln!("mdview: {}", e);
+            false
         }
-        Err(e) => eprintln!("mdview: {}", e),
     }
 }

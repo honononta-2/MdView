@@ -273,7 +273,7 @@ pub struct HistorySettingsModal {
 
 impl HistorySettingsModal {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let config = AppState::get(cx).history.config().clone();
+        let config = AppState::get(cx).library.read(cx).history().config().clone();
         let value = config.snapshot_interval.to_string();
         let interval = cx.new(|cx| InputState::new(window, cx));
         interval.update(cx, |i, cx| i.set_value(value, window, cx));
@@ -390,7 +390,8 @@ impl Render for HistorySettingsModal {
                         let mut config = this.config.clone();
                         let value = this.interval.read(cx).value().trim().parse::<u32>().unwrap_or(20);
                         config.snapshot_interval = value.clamp(5, 100);
-                        AppState::get_mut(cx).history.set_config(config);
+                        let library = AppState::get(cx).library.clone();
+                        library.update(cx, |l, _| l.set_history_config(config));
                         window.remove_window();
                     }))),
             )

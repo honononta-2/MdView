@@ -804,23 +804,27 @@ fn render_deflist(node: &MarkdownNode, doc: &WeakEntity<DocumentView>, key: usiz
         return div().into_any_element();
     };
     let inputs = doc.upgrade().map(|d| d.read(cx).form_inputs().to_vec()).unwrap_or_default();
+    // 同じ文書に定義リストが複数あっても要素IDが重ならないよう、ブロックの位置を混ぜる
+    let block = node.source_range().map_or(0, |r| r.start);
+    let key = key * 1_000_000 + block;
     let text_input = |index: usize, placeholder: &str| -> AnyElement {
         match inputs.get(index) {
             Some(state) => div()
+                .id(("dl-input", key * 4096 + index))
                 .min_w(px(200.))
                 .px(px(8.))
                 .py(px(2.))
                 .border_1()
                 .border_color(p.border)
                 .rounded(px(4.))
+                .when(cfg!(target_os = "windows"), |d| {
+                    d.on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
+                })
                 .child(Input::new(state).appearance(false))
                 .into_any_element(),
             None => div().child(placeholder.to_string()).into_any_element(),
         }
     };
-    // 同じ文書に定義リストが複数あっても要素IDが重ならないよう、ブロックの位置を混ぜる
-    let block = node.source_range().map_or(0, |r| r.start);
-    let key = key * 1_000_000 + block;
     let inline = |id: usize, text: &str| TextView::markdown(("dl-text", key * 4096 + id), text.to_string()).selectable(true);
     let mut list = div().flex().flex_col().mb(px(0.));
     for (i, row) in data.rows.iter().enumerate() {
